@@ -16,6 +16,14 @@ import {
 import { effectiveDimensions } from "../levels.js";
 import { redactRosterNames } from "../blind/textRedact.js";
 import { listAudits, saveAudit } from "../auth/api.js";
+import { formatProblemLabel } from "../problemLabel.js";
+
+const readAsDataUrl = (file) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(file);
+});
 
 const TIER = {
   P4: { fg: "#0F6E56", bg: "#E1F5EE" },
@@ -28,7 +36,11 @@ const DIM_LABEL = { conceptualUnderstanding: "Conceptual", problemSolving: "Prob
 export default function AuditPanel({
   results, overrides, setOverrides, studentMapping, vaulted, courseCode, assignment,
   images, roster, signedIn, audit, setAudit, labelFor, getProblemTier, onOpenReport, onSaved,
+  attachedPages, setAttachedPages, renderPdf,
 }) {
+  const [dragOver, setDragOver] = useState(false);
+  const [attaching, setAttaching] = useState(false);
+  const [attachError, setAttachError] = useState("");
   const [historyNote, setHistoryNote] = useState("");
   const [saveState, setSaveState] = useState(""); // "" | "saving" | "saved" | error text
   const lastSaved = useRef("");
@@ -126,6 +138,35 @@ export default function AuditPanel({
   };
 
   const thumb = images && images[item.paperIndex] && images[item.paperIndex].image;
+  const attached = (attachedPages && attachedPages[item.paperIndex]) || [];
+
+  // "Attach page": read the instructor's own copy of the student's file in the browser
+  // (images as-is, PDFs rendered page by page) and show it here. In memory only.
+  const attachFiles = async (fileList) => {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    const paperIndex = item.paperIndex;
+    setAttachError(""); setAttaching(true);
+    try {
+      const pages = [];
+      for (const f of files) {
+        const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+        if (isPdf) {
+          const imgs = await renderPdf(f);
+          imgs.forEach((b64) => pages.push({ src: `data:image/jpeg;base64,${b64}` }));
+        } else if (/^image\/(jpeg|png|gif|webp|bmp)$/.test(f.type)) {
+          pages.push({ src: await readAsDataUrl(f) });
+        } else {
+          setAttachError(`${f.name}: this browser can't show that file type. Use a JPG, PNG or PDF.`);
+        }
+      }
+      if (pages.length) setAttachedPages((prev) => ({ ...prev, [paperIndex]: [...(prev[paperIndex] || []), ...pages] }));
+    } catch {
+      setAttachError("Couldn't open that file.");
+    } finally {
+      setAttaching(false);
+    }
+  };
   const ov = (student && overrides[student.studentName]) || {};
   const dims = student ? effectiveDimensions(student, ov) : {};
   const done = itemDone(item);
@@ -180,35 +221,69 @@ export default function AuditPanel({
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 14 }}>
-        <div style={{ border: "1px solid #E6E4DC", borderRadius: 6, overflow: "hidden", background: "#FAFAF7", minHeight: 160 }}>
-          {thumb
-            ? <img src={`data:image/jpeg;base64,${thumb}`} alt={`Paper ${pos + 1} — page as graded`} style={{ display: "block", width: "100%" }} />
-            : <div style={{ padding: 16, fontSize: 12, color: "#888" }}>The page image isn&apos;t available (it isn&apos;t kept when a session is resumed). Open the submission in Blackboard to compare.</div>}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))", gap: 14, alignItems: "start" }}>
+        {/* The student's page: the page as graded when this session still has it, plus any
+            file the instructor attaches here. Attached files stay in this browser tab's
+            memory — never saved, never uploaded, never sent to the grader. */}
+        <div
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => { e.preventDefault(); setDragOver(false); attachFiles(e.dataTransfer.files); }}
+          style={{ border: dragOver ? "2px dashed #2860C8" : "1px solid #E6E4DC", borderRadius: 6, overflow: "hidden", background: "#FAFAF7", minWidth: 0 }}>
+          {thumb && <img src={`data:image/jpeg;base64,${thumb}`} alt={`Paper ${pos + 1} — page as graded`} style={{ display: "block", width: "100%" }} />}
+          {attached.map((pg, k) => (
+            <img key={k} src={pg.src} alt={`Paper ${pos + 1} — attached page ${k + 1}`} style={{ display: "block", width: "100%", borderTop: k || thumb ? "1px solid #E6E4DC" : "none" }} />
+          ))}
+          <div style={{ padding: 12, fontSize: 12, color: "#5A5A55", textAlign: "left" }}>
+            {!thumb && !attached.length && (
+              <p style={{ margin: "0 0 8px" }}>
+                The page image isn&apos;t kept when a session is resumed. Attach the student&apos;s file to compare — it stays on this computer and is not uploaded.
+              </p>
+            )}
+            <label style={S.attach}>
+              {attaching ? "Opening…" : thumb || attached.length ? "＋ Attach another page" : "📎 Attach page"}
+              <input type="file" accept="image/*,application/pdf,.pdf" multiple style={{ display: "none" }}
+                onChange={(e) => { attachFiles(e.target.files); e.target.value = ""; }} />
+            </label>
+            <span style={{ marginLeft: 8, color: "#888" }}>or drop the file here</span>
+            {attachError && <div style={{ marginTop: 6, color: "#9f1239" }}>{attachError}</div>}
+          </div>
         </div>
-        <div style={{ fontSize: 13 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+
+        <div style={{ fontSize: 13, textAlign: "left", minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
             <span style={{ fontSize: 12, color: "#5A5A55" }}>Grader&apos;s level</span>
             <Level l={item.graderLevel} big />
             {ov.overall && ov.overall !== item.graderLevel && <span style={{ fontSize: 12, color: "#5A5A55" }}>→ now <Level l={ov.overall} /></span>}
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 10px", marginBottom: 12 }}>
             {Object.entries(dims).map(([k, v]) => (
-              <span key={k} style={{ fontSize: 11, color: "#5A5A55" }}>{DIM_LABEL[k] || k} <Level l={v} /></span>
+              <span key={k} style={{ fontSize: 11, color: "#5A5A55", whiteSpace: "nowrap" }}>{DIM_LABEL[k] || k} <Level l={v} /></span>
             ))}
           </div>
+          {/* Same block layout as the instructor report's Problem Breakdown: label and
+              level on one line, the comments below, full text, wrapping. */}
           {(student?.problems || []).length > 0 && (
-            <div style={{ maxHeight: 220, overflowY: "auto", borderTop: "1px solid #EEE", paddingTop: 6 }}>
-              {student.problems.map((p, k) => (
-                <div key={k} style={{ display: "flex", gap: 8, padding: "3px 0", alignItems: "baseline" }}>
-                  <span style={{ minWidth: 34, fontWeight: 600 }}>#{p.id || k + 1}</span>
-                  <Level l={getProblemTier(student.studentName, p.id, p.tier)} />
-                  <span style={{ color: "#5A5A55", fontSize: 12 }}>{p.reasoning ? String(p.reasoning).slice(0, 140) : p.description || ""}</span>
-                </div>
-              ))}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {student.problems.map((p, k) => {
+                const pt = getProblemTier(student.studentName, p.id, p.tier);
+                const t = TIER[pt] || { fg: "#888", bg: "#F4F3EE" };
+                return (
+                  <div key={k} data-testid="audit-problem" style={{ border: "1px solid #E8E6DE", borderLeft: `4px solid ${t.fg}`, borderRadius: 6, padding: "10px 12px", background: "#FAFAF7", textAlign: "left", overflowWrap: "anywhere" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, marginBottom: 4 }}>
+                      <span style={{ fontWeight: 700, fontSize: 14, minWidth: 0 }}>{formatProblemLabel(p.id || String(k + 1))}</span>
+                      <span style={{ flexShrink: 0 }}><Level l={pt} /></span>
+                    </div>
+                    {p.description && <div style={{ fontSize: 12, color: "#5A5A55", marginBottom: 4 }}>{p.description}</div>}
+                    {p.processAssessment && <div style={{ fontSize: 12, color: "#3A3A35", marginBottom: 4 }}><strong>Process:</strong> {p.processAssessment}</div>}
+                    {p.reasoning && <div style={{ fontSize: 12, color: "#5A5A55" }}>{p.reasoning}</div>}
+                    {p.flagReason && <div style={{ fontSize: 11, color: "#856404", marginTop: 4 }}>⚑ {p.flagReason}</div>}
+                  </div>
+                );
+              })}
             </div>
           )}
-          {student?.feedback && <p style={{ fontSize: 12, color: "#5A5A55", margin: "8px 0 0" }}>{student.feedback}</p>}
+          {student?.feedback && <p style={{ fontSize: 12, color: "#5A5A55", margin: "10px 0 0" }}>{student.feedback}</p>}
           <button type="button" onClick={() => onOpenReport(item.paperIndex)} style={S.link}>Open the full report ↓</button>
         </div>
       </div>
@@ -289,7 +364,8 @@ function Level({ l, big }) {
 }
 
 const S = {
-  card: { background: "#fff", border: "2px solid #1A1A18", borderRadius: 8, padding: 20, marginBottom: 16 },
+  card: { background: "#fff", border: "2px solid #1A1A18", borderRadius: 8, padding: "clamp(12px, 4vw, 20px)", marginBottom: 16, textAlign: "left", boxSizing: "border-box", maxWidth: "100%", overflowWrap: "anywhere" },
+  attach: { display: "inline-block", padding: "8px 12px", fontSize: 13, fontWeight: 700, borderRadius: 6, border: "1px dashed #2860C8", color: "#2860C8", background: "#fff", cursor: "pointer" },
   h3: { margin: 0, fontSize: 16, fontWeight: 700 },
   muted: { margin: "6px 0 0", fontSize: 12, color: "#888" },
   warn: { marginTop: 10, padding: "8px 12px", fontSize: 13, background: "#FDF2E3", border: "1px solid #E5B769", borderRadius: 6, color: "#8a4b00" },

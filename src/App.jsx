@@ -755,6 +755,9 @@ export default function DM3AGraderV5() {
   // levels and the queue. Aliases and levels only. Cleared on every fresh run.
   const [audit, setAudit] = useState(null);
   const [auditSavedTick, setAuditSavedTick] = useState(0);
+  // Pages the instructor attached in the audit panel, by paper index. In memory only:
+  // never persisted with the session, never uploaded, never sent to the grader.
+  const [attachedPages, setAttachedPages] = useState({});
   const [problemOverrides, setProblemOverrides] = useState({});
   const [activeStudent, setActiveStudent] = useState(0);
   const [rosterMap, setRosterMap] = useState({}); // studentId -> "Last, First"
@@ -2150,6 +2153,7 @@ export default function DM3AGraderV5() {
       if (snap.courseCode) selectActiveCourse(snap.courseCode);
       // Resumed sessions carry no thumbnails/redaction counts (not persisted); clear
       // any stale per-run notices so they don't bleed across sessions. (#23/#25)
+      setAttachedPages({});
       setSubmissionImages([]); setRedactStats(null); setRedactWarning(false); setBbStubNote(0);
       setPendingResume(null);
       setShowLanding(false);
@@ -3393,7 +3397,7 @@ Return a JSON array with exactly ONE student object.`;
       setBbStubNote(bbStubFiles.length); // #25
       setResults(gradedRows);
       setOverrides({});
-      setAudit(null); // a fresh run is a fresh audit batch
+      setAudit(null); setAttachedPages({}); // a fresh run is a fresh audit batch
       setActiveStudent(0);
     }
     setLoading(false);
@@ -3958,7 +3962,7 @@ Return a JSON array with one object per student found in the submission.`;
       setSubmissionImages(gradedImages);
       setResults(gradedRows);
       setOverrides({});
-      setAudit(null); // a fresh run is a fresh audit batch
+      setAudit(null); setAttachedPages({}); // a fresh run is a fresh audit batch
       setActiveStudent(0);
       if (heicFailed.length > 0) setHeicFailedFiles(heicFailed);
     }
@@ -4186,7 +4190,7 @@ Return a JSON array with exactly ONE student object.`;
 
     setOverrides({});
 
-    setAudit(null); // a fresh run is a fresh audit batch
+    setAudit(null); setAttachedPages({}); // a fresh run is a fresh audit batch
     setActiveStudent(0);
     if (heicFailed.length > 0) setHeicFailedFiles(heicFailed);
     setLoading(false);
@@ -6091,7 +6095,7 @@ Return a JSON array with exactly ONE student object.`;
                   👤 Student Report
                 </button>
               )}
-              <button style={styles.btn} onClick={() => { try { localStorage.removeItem(DM3A_SESSION_KEY); } catch { /* ignore */ } setPendingResume(null); setStep("setup"); setResults([]); setGradedAt(null); setAudit(null); setStudentFiles([]); setAssignmentFile(null); setAnswerKeyFile(null); setProblemOverrides({}); setIsBatchPDF(false); setBatchMode("auto"); setCombineImages(false); setCombinedStudentName(""); setFileSizeWarnings([]); setIsBBBatch(false); setBbGroups([]); }}>New Session</button>
+              <button style={styles.btn} onClick={() => { try { localStorage.removeItem(DM3A_SESSION_KEY); } catch { /* ignore */ } setPendingResume(null); setStep("setup"); setResults([]); setGradedAt(null); setAudit(null); setAttachedPages({}); setStudentFiles([]); setAssignmentFile(null); setAnswerKeyFile(null); setProblemOverrides({}); setIsBatchPDF(false); setBatchMode("auto"); setCombineImages(false); setCombinedStudentName(""); setFileSizeWarnings([]); setIsBBBatch(false); setBbGroups([]); }}>New Session</button>
             </div>
           </div>
         </div>
@@ -6269,6 +6273,9 @@ Return a JSON array with exactly ONE student object.`;
               getProblemTier={getProblemTier}
               onOpenReport={(i) => { setActiveStudent(i); setTimeout(() => document.getElementById("student-tabs")?.scrollIntoView({ behavior: "smooth" }), 0); }}
               onSaved={bumpAuditSaved}
+              attachedPages={attachedPages}
+              setAttachedPages={setAttachedPages}
+              renderPdf={(f) => pdfToImages(f, 8, 1400, 0.8)}
             />
             <AccuracyDashboard courseCode={activeCourseCode} signedIn={!!authUser} refreshKey={auditSavedTick} />
           </>
