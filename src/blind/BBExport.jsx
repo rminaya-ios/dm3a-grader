@@ -10,7 +10,9 @@ import {
 
 const BRAND = '#2860C8';
 
-export default function BBExport({ results, studentMapping, overrides, mapping, courseCode }) {
+// guardExport: App's posting guard — warns (never blocks) when this batch's audit is
+// unfinished, then runs the export. Defaults to running it straight away.
+export default function BBExport({ results, studentMapping, overrides, mapping, courseCode, guardExport = (run) => run() }) {
   const [parsed, setParsed] = useState(null);
   const [gradeCols, setGradeCols] = useState([]);
   const [colIndex, setColIndex] = useState(-1);
@@ -46,6 +48,10 @@ export default function BBExport({ results, studentMapping, overrides, mapping, 
   const fillAndDownload = () => {
     setError('');
     if (!parsed || colIndex < 0) { setError('Upload a Blackboard file and select a grade column first.'); return; }
+    guardExport(doFill);
+  };
+
+  const doFill = () => {
     const fmt = makeGradeFormatter(mode, DEFAULT_TIER_PCT);
     const j = joinGrades({
       headers: parsed.headers, dataRows: parsed.dataRows,
@@ -91,7 +97,7 @@ export default function BBExport({ results, studentMapping, overrides, mapping, 
             <label><input type="radio" checked={mode === 'percent'} onChange={() => setMode('percent')} /> Percentage midpoint (P4=95 · P3=85 · P2=70 · P1=50)</label>
           </div>
 
-          <button type="button" style={S.primary} onClick={fillAndDownload}>Fill &amp; download completed CSV</button>
+          <button type="button" style={S.primary} onClick={() => fillAndDownload()}>Fill &amp; download completed CSV</button>
         </div>
       )}
 

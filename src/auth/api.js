@@ -87,6 +87,11 @@ export const getSettings = () => call('/api/my/settings');
 
 export const saveSettings = (fields) => call('/api/my/settings', { method: 'PUT', body: fields });
 
+// Grading audits (src/audit/auditLogic.js). Aliases and counts only.
+export const listAudits = (courseCode) =>
+  call(`/api/my/audit${courseCode ? `?courseCode=${encodeURIComponent(courseCode)}` : ''}`);
+export const saveAudit = (doc) => call('/api/my/audit', { method: 'PUT', body: doc });
+
 // Shared with the server (lib/auth.js). Kept in sync by hand — the server is
 // authoritative and re-validates every password it is sent.
 export const MIN_PASSWORD_LENGTH = 10;

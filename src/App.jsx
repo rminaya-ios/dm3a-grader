@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, lazy, Suspense } from "react";
+import { useState, useRef, useEffect, useMemo, useCallback, lazy, Suspense } from "react";
 // Blackboard export (Blind Grading, Part D). Lazy so PapaParse loads only when used.
 const BBExport = lazy(() => import("./blind/BBExport.jsx"));
 // Blind Grading (Parts A/B). Only the tiny WebCrypto helpers are static-imported;
@@ -29,6 +29,10 @@ import LandingPage from "./LandingPage";
 // passed in — StudentReport.jsx never looks a name up.
 import { StudentReportModal } from "./StudentReport.jsx";
 import { applyLevelRule, effectiveOverall } from "./levels.js";
+// Grading audit (after Confirm Students) and the running accuracy record.
+import AuditPanel from "./audit/AuditPanel.jsx";
+import AccuracyDashboard from "./audit/AccuracyDashboard.jsx";
+import { papersLeft } from "./audit/auditLogic.js";
 import { generateStudentReportPDF } from "./studentReportPdf.js";
 // Instructor accounts. AuthGate replaces the old shared-password screen; authApi
 // also carries the account-scoped course endpoints used by persistCourses().
@@ -747,6 +751,10 @@ export default function DM3AGraderV5() {
   // upload that had not been graded yet. Every place that starts a new setup clears it.
   const clearRunError = () => setError("");
   const [overrides, setOverrides] = useState({});
+  // This batch's grading audit (src/audit/AuditPanel.jsx): the seed, the frozen grader
+  // levels and the queue. Aliases and levels only. Cleared on every fresh run.
+  const [audit, setAudit] = useState(null);
+  const [auditSavedTick, setAuditSavedTick] = useState(0);
   const [problemOverrides, setProblemOverrides] = useState({});
   const [activeStudent, setActiveStudent] = useState(0);
   const [rosterMap, setRosterMap] = useState({}); // studentId -> "Last, First"
@@ -2015,7 +2023,7 @@ export default function DM3AGraderV5() {
       const snap = {
         v: 1, savedAt: Date.now(), courseCode: activeCourseCode, count: results.length,
         subject, assignment, assignmentWeight, assignmentIndex, semesterTag,
-        results, overrides, studentMapping, activeStudent,
+        results, overrides, studentMapping, activeStudent, audit,
       };
       if (namesUnlocked) {
         const secrets = (unlockedRosters[activeCourseCode] || []).flatMap((r) => [r.studentName, r.studentEmail]).filter(Boolean);
@@ -2023,7 +2031,7 @@ export default function DM3AGraderV5() {
       }
       localStorage.setItem(DM3A_SESSION_KEY, JSON.stringify(snap));
     } catch { /* storage unavailable */ }
-  }, [step, results, overrides, studentMapping, activeStudent, activeCourseCode, subject, assignment, assignmentWeight, assignmentIndex, semesterTag, activeVaulted, namesUnlocked, unlockedRosters]);
+  }, [step, results, overrides, studentMapping, activeStudent, activeCourseCode, subject, assignment, assignmentWeight, assignmentIndex, semesterTag, activeVaulted, namesUnlocked, unlockedRosters, audit]);
 
   // Restore-on-mount: offer resume if a recent snapshot exists for a known course.
   useEffect(() => {
@@ -2131,6 +2139,7 @@ export default function DM3AGraderV5() {
       setResults(snap.results);
       setGradedAt(snap.savedAt || Date.now());
       setOverrides(snap.overrides || {});
+      setAudit(snap.audit || null);
       setStudentMapping(snap.studentMapping || {});
       setActiveStudent(snap.activeStudent || 0);
       setSubject(snap.subject || "");
@@ -3384,6 +3393,7 @@ Return a JSON array with exactly ONE student object.`;
       setBbStubNote(bbStubFiles.length); // #25
       setResults(gradedRows);
       setOverrides({});
+      setAudit(null); // a fresh run is a fresh audit batch
       setActiveStudent(0);
     }
     setLoading(false);
@@ -3948,6 +3958,7 @@ Return a JSON array with one object per student found in the submission.`;
       setSubmissionImages(gradedImages);
       setResults(gradedRows);
       setOverrides({});
+      setAudit(null); // a fresh run is a fresh audit batch
       setActiveStudent(0);
       if (heicFailed.length > 0) setHeicFailedFiles(heicFailed);
     }
@@ -4174,10 +4185,31 @@ Return a JSON array with exactly ONE student object.`;
     // ── END RECORD SUBMISSION ─────────────────────────────────────────────────
 
     setOverrides({});
+
+    setAudit(null); // a fresh run is a fresh audit batch
     setActiveStudent(0);
     if (heicFailed.length > 0) setHeicFailedFiles(heicFailed);
     setLoading(false);
     setStep("results");
+  }
+
+  // Stable, so the audit panel's save effect doesn't re-run on every render.
+  const bumpAuditSaved = useCallback(() => setAuditSavedTick((t) => t + 1), []);
+
+  // Posting guard: every path that takes grades out of the app (CSV, report PDFs, the
+  // Student Report download, Export to Blackboard) goes through here. An unfinished
+  // or not-yet-started audit raises a warning, never a block.
+  const [pendingExport, setPendingExport] = useState(null); // { run, left }
+  function auditExportStatus() {
+    if (isStudentMode || !results.some((r) => !isUngraded(r))) return null;
+    if (!audit) return { left: null }; // audit not started (e.g. before Confirm Students)
+    const left = papersLeft(audit.queue);
+    return left > 0 ? { left } : null;
+  }
+  function guardExport(run) {
+    const st = auditExportStatus();
+    if (st) { setPendingExport({ run, left: st.left }); return; }
+    run();
   }
 
   // ─── PROBLEM OVERRIDE HELPER ─────────────────────────────────────────────
@@ -5987,11 +6019,11 @@ Return a JSON array with exactly ONE student object.`;
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button style={styles.btnOutline} onClick={() => setStep("setup")}>← Back to Setup</button>
-              <button style={styles.btnOutline} onClick={exportCSV}>Export CSV</button>
-              <button style={{ ...styles.btnOutline, opacity: generatingReports ? 0.6 : 1 }} onClick={downloadAllReports} disabled={generatingReports}>
+              <button style={styles.btnOutline} onClick={() => guardExport(exportCSV)}>Export CSV</button>
+              <button style={{ ...styles.btnOutline, opacity: generatingReports ? 0.6 : 1 }} onClick={() => guardExport(downloadAllReports)} disabled={generatingReports}>
                 {generatingReports ? "Generating reports…" : "⬇ Download All Reports"}
               </button>
-              <button style={{ ...styles.btnOutline, opacity: generatingStudentReports ? 0.6 : 1 }} onClick={downloadAllStudentReports} disabled={generatingStudentReports}
+              <button style={{ ...styles.btnOutline, opacity: generatingStudentReports ? 0.6 : 1 }} onClick={() => guardExport(downloadAllStudentReports)} disabled={generatingStudentReports}
                 title="One student-facing PDF per student, same file naming — a whole class at once.">
                 {generatingStudentReports ? "Generating student reports…" : "👤 Student Reports (all)"}
               </button>
@@ -6052,14 +6084,14 @@ Return a JSON array with exactly ONE student object.`;
                   e.target.value = "";
                 }}
               />
-              <button style={styles.btnOutline} onClick={() => downloadStudentReport(student, activeStudent)}>⬇ Download Report</button>
+              <button style={styles.btnOutline} onClick={() => guardExport(() => downloadStudentReport(student, activeStudent))}>⬇ Download Report</button>
               {!isUngraded(student) && (
                 <button style={styles.btnOutline} onClick={() => setStudentReportIndex(activeStudent)}
                   title="The student-facing version of this report — screenshot it or save the PDF to attach in Blackboard.">
                   👤 Student Report
                 </button>
               )}
-              <button style={styles.btn} onClick={() => { try { localStorage.removeItem(DM3A_SESSION_KEY); } catch { /* ignore */ } setPendingResume(null); setStep("setup"); setResults([]); setGradedAt(null); setStudentFiles([]); setAssignmentFile(null); setAnswerKeyFile(null); setProblemOverrides({}); setIsBatchPDF(false); setBatchMode("auto"); setCombineImages(false); setCombinedStudentName(""); setFileSizeWarnings([]); setIsBBBatch(false); setBbGroups([]); }}>New Session</button>
+              <button style={styles.btn} onClick={() => { try { localStorage.removeItem(DM3A_SESSION_KEY); } catch { /* ignore */ } setPendingResume(null); setStep("setup"); setResults([]); setGradedAt(null); setAudit(null); setStudentFiles([]); setAssignmentFile(null); setAnswerKeyFile(null); setProblemOverrides({}); setIsBatchPDF(false); setBatchMode("auto"); setCombineImages(false); setCombinedStudentName(""); setFileSizeWarnings([]); setIsBBBatch(false); setBbGroups([]); }}>New Session</button>
             </div>
           </div>
         </div>
@@ -6216,6 +6248,32 @@ Return a JSON array with exactly ONE student object.`;
           </div>
         )}
 
+        {/* Grading audit — after Confirm Students (or straight away when this course has
+            no roster to confirm). Then the running accuracy record. */}
+        {!isStudentMode && results.some((r) => !isUngraded(r)) && (rosterConfirmed || !(activeCourseCode && activeRoster.length >= 1)) && (
+          <>
+            <AuditPanel
+              results={results}
+              overrides={overrides}
+              setOverrides={setOverrides}
+              studentMapping={studentMapping}
+              vaulted={activeVaulted}
+              courseCode={activeCourseCode}
+              assignment={assignment}
+              images={submissionImages}
+              roster={unlockedRosters[activeCourseCode] || activeRoster || []}
+              signedIn={!!authUser}
+              audit={audit}
+              setAudit={setAudit}
+              labelFor={(i) => (results[i] ? reportIdentity(results[i], i).display : `Submission ${i + 1}`)}
+              getProblemTier={getProblemTier}
+              onOpenReport={(i) => { setActiveStudent(i); setTimeout(() => document.getElementById("student-tabs")?.scrollIntoView({ behavior: "smooth" }), 0); }}
+              onSaved={bumpAuditSaved}
+            />
+            <AccuracyDashboard courseCode={activeCourseCode} signedIn={!!authUser} refreshKey={auditSavedTick} />
+          </>
+        )}
+
         {/* Student Mode — practice estimate banner (always shown in student flow) */}
         {isStudentMode && (
           <div style={{ background: "#EFF6FF", border: "1px solid #BFDBFE", borderRadius: 6, padding: "10px 14px", marginBottom: 16, fontSize: 13, color: "#1D4ED8" }}>
@@ -6334,12 +6392,13 @@ Return a JSON array with exactly ONE student object.`;
               overrides={overrides}
               mapping={unlockedRosters[activeCourseCode] || []}
               courseCode={activeCourseCode}
+              guardExport={guardExport}
             />
           </Suspense>
         )}
 
         {/* Student Tabs */}
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16 }}>
+        <div id="student-tabs" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16 }}>
           {results.map((s, i) => {
             const t = effectiveOverall(s, overrides[s.studentName]);
             return (
@@ -6638,12 +6697,37 @@ Return a JSON array with exactly ONE student object.`;
             data={buildStudentReportData(results[studentReportIndex], studentReportIndex)}
             onClose={() => setStudentReportIndex(null)}
             downloading={studentReportBusy}
-            onDownload={async () => {
+            onDownload={() => guardExport(async () => {
               setStudentReportBusy(true);
               try { await downloadStudentVersionReport(results[studentReportIndex], studentReportIndex); }
               finally { setStudentReportBusy(false); }
-            }}
+            })}
           />
+        )}
+
+        {/* Posting guard dialog (guardExport). Fixed, so it shows above the Student Report window too. */}
+        {pendingExport && (
+          <div role="alertdialog" aria-label="Audit not finished" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 10000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+            <div style={{ background: "#fff", borderRadius: 10, padding: 20, maxWidth: 420, width: "100%", boxShadow: "0 10px 30px rgba(0,0,0,0.25)" }}>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "#8a4b00", marginBottom: 6 }}>
+                {pendingExport.left == null
+                  ? "Audit not started. Export anyway?"
+                  : `Audit not finished: ${pendingExport.left} paper${pendingExport.left === 1 ? "" : "s"} left. Export anyway?`}
+              </div>
+              <p style={{ fontSize: 13, color: "#5A5A55", margin: "0 0 14px" }}>
+                {pendingExport.left == null
+                  ? "This batch hasn't been audited yet. The audit starts after Confirm Students."
+                  : "Grades on papers you haven't checked yet may still change."}
+              </p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button type="button" style={styles.btn} onClick={() => { const { run } = pendingExport; setPendingExport(null); run(); }}>Export anyway</button>
+                <button type="button" style={styles.btnOutline} onClick={() => {
+                  setPendingExport(null); setStudentReportIndex(null);
+                  setTimeout(() => document.getElementById("audit-panel")?.scrollIntoView({ behavior: "smooth" }), 0);
+                }}>Finish the audit first</button>
+              </div>
+            </div>
+          </div>
         )}
 
       </div>

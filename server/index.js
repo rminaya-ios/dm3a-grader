@@ -1135,6 +1135,8 @@ app.use('/api/auth', authRoutes);
 app.use('/api/my/courses', myCoursesRoutes);
 // Hub: per-owner Settings shared by every tool (bands, BB points, late policy).
 app.use('/api/my/settings', require('./routes/settings.js'));
+// Grading audits: aliases and counts only (models/AuditBatch.js).
+app.use('/api/my/audit', require('./routes/audit.js'));
 // Hub roster API (roster v2, server-managed encryption — docs/roster-vault-v2.md).
 // The one route family that deliberately accepts names; it seals them with
 // lib/rosterCrypto.js before they reach the database, so piiGuard is not applied.
