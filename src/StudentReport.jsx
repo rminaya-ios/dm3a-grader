@@ -10,6 +10,7 @@
 // FERPA: this file NEVER looks a name up. The caller resolves identity through
 // the same reportIdentity() the instructor report uses and passes the finished
 // string in `data.name` — there is no second name source in the app.
+import { formatProblemLabel } from "./problemLabel.js";
 import { createPortal } from "react-dom";
 
 // Same fonts and level colors as the instructor report — it has to read as the
@@ -95,7 +96,7 @@ export function StudentReportBody({ data }) {
               <div key={i} className="dm3a-sr-avoid-break" style={{ border: `1px solid ${tierBorder[p.level] || "#E8E6DE"}`, borderLeft: `4px solid ${tierColor[p.level] || "#888"}`, borderRadius: 6, padding: "10px 12px", background: "#FAFAF7" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, marginBottom: 6 }}>
                   <div>
-                    <span style={{ fontWeight: 700, fontSize: 14, marginRight: 8 }}>Problem {p.id}</span>
+                    <span style={{ fontWeight: 700, fontSize: 14, marginRight: 8 }}>{formatProblemLabel(p.id)}</span>
                     <span style={{ fontSize: 12, color: "#5A5A55" }}>{p.description}</span>
                   </div>
                   <span style={badge(p.level)}>{p.level}</span>

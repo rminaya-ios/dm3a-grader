@@ -33,6 +33,9 @@ import { applyLevelRule, effectiveOverall } from "./levels.js";
 import AuditPanel from "./audit/AuditPanel.jsx";
 import AccuracyDashboard from "./audit/AccuracyDashboard.jsx";
 import { papersLeft } from "./audit/auditLogic.js";
+// Readable problem labels ("Part (b): Degrees of freedom") on every report surface.
+import { formatProblemLabel } from "./problemLabel.js";
+import { drawProblemRows } from "./pdfProblemRows.js";
 import { generateStudentReportPDF } from "./studentReportPdf.js";
 // Instructor accounts. AuthGate replaces the old shared-password screen; authApi
 // also carries the account-scoped course endpoints used by persistCourses().
@@ -4241,7 +4244,7 @@ Return a JSON array with exactly ONE student object.`;
       const t = getProblemTier(student.studentName, prob.id, prob.tier);
       return `
         <tr style="border-bottom:1px solid #E8E6DE;">
-          <td style="padding:8px 10px;font-weight:600;">Problem ${prob.id}</td>
+          <td style="padding:8px 10px;font-weight:600;">${formatProblemLabel(prob.id)}</td>
           <td style="padding:8px 10px;font-size:12px;color:#5A5A55;">${prob.description || ""}</td>
           <td style="padding:8px 10px;text-align:center;">
             <span style="background:${tierColors[t]}20;color:${tierColors[t]};border:1px solid ${tierColors[t]}40;border-radius:4px;padding:2px 8px;font-weight:700;">${t}</span>
@@ -4513,26 +4516,12 @@ Return a JSON array with exactly ONE student object.`;
       doc.text("PROBLEM BREAKDOWN", M + 3, y + 4.5);
       doc.setTextColor(0, 0, 0);
       y += 8;
-      const NOTE_X = M + 26; const NOTE_W = W - M - NOTE_X - 6; const LINE_H = 4.5;
-      probs.forEach((prob, idx) => {
-        doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(0, 0, 0); // hard reset every row
-        doc.setFontSize(8); doc.setFont("helvetica", "normal");
-        const noteText = (prob.processAssessment || prob.description || "").replace(/[^\x00-\xFF]/g, '').replace(/°/g, ' deg').replace(/·/g, '-').replace(/≈/g, '~').replace(/"/g, '"');
-        const noteLines = doc.splitTextToSize(noteText, NOTE_W);
-        const rowH = Math.max(9, noteLines.length * LINE_H + 4);
-        if (y + rowH > 270) { doc.addPage(); y = 20; }
-        const ptc = tierColors[getProblemTier(student.studentName, prob.id, prob.tier)] || [80, 80, 80];
-        doc.setFillColor(idx % 2 === 0 ? 248 : 255, idx % 2 === 0 ? 247 : 255, idx % 2 === 0 ? 244 : 255);
-        doc.rect(M, y, W - M * 2, rowH, "F");
-        const textY = y + LINE_H + 1;
-        doc.setFontSize(8); doc.setFont("helvetica", "bold"); doc.setTextColor(...ptc);
-        doc.text(`${prob.id}`, M + 2, textY);
-        doc.setFont("helvetica", "bold"); doc.setTextColor(...ptc);
-        doc.text(getProblemTier(student.studentName, prob.id, prob.tier), M + 14, textY);
-        doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(50, 50, 50);
-        doc.text(noteLines, NOTE_X, textY);
-        y += rowH;
-      });
+      // Stacked rows: readable label + level, the note wrapped below (src/pdfProblemRows.js).
+      y = drawProblemRows(doc, probs.map((prob) => ({
+        id: prob.id,
+        level: getProblemTier(student.studentName, prob.id, prob.tier),
+        note: prob.processAssessment || prob.description || "",
+      })), { M, W, y, color: (l) => tierColors[l] });
     }
 
     // Feedback
@@ -6607,7 +6596,7 @@ Return a JSON array with exactly ONE student object.`;
                   <div key={i} style={{ border: `1px solid ${tierBorder[pt] || "#E8E6DE"}`, borderLeft: `4px solid ${tierColor[pt] || "#888"}`, borderRadius: 6, padding: "10px 12px", background: "#FAFAF7" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
                       <div>
-                        <span style={{ fontWeight: 700, fontSize: 14, marginRight: 8 }}>Problem {prob.id}</span>
+                        <span style={{ fontWeight: 700, fontSize: 14, marginRight: 8 }}>{formatProblemLabel(prob.id)}</span>
                         <span style={{ fontSize: 12, color: "#5A5A55" }}>{prob.description}</span>
                         {prob.flagged && <span style={{ marginLeft: 8, background: "#FFF3CD", border: "1px solid #FFCA2C", borderRadius: 4, fontSize: 10, fontWeight: 700, padding: "1px 6px", color: "#856404" }}>⚑ Review</span>}
                       </div>

@@ -5,6 +5,8 @@
 
 // Strip characters jsPDF's built-in Helvetica cannot encode — same normalization
 // the instructor PDF applies, so the two files read alike.
+import { formatProblemLabel } from "./problemLabel.js";
+
 const pdfSafe = (s) => String(s || "")
   .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
   .replace(/[–—]/g, "-").replace(/…/g, "...")
@@ -80,7 +82,7 @@ export async function generateStudentReportPDF(data) {
     const TW = W - M * 2 - 6;
     data.problems.forEach((p) => {
       const ptc = RGB[p.level] || [80, 80, 80];
-      const head = pdfSafe(`Problem ${p.id}${p.description ? ` — ${p.description}` : ""}`);
+      const head = pdfSafe(`${formatProblemLabel(p.id)}${p.description ? ` — ${p.description}` : ""}`);
       doc.setFontSize(9); doc.setFont("helvetica", "bold");
       const headLines = doc.splitTextToSize(head, TW - 14);
       doc.setFontSize(8.5); doc.setFont("helvetica", "normal");
