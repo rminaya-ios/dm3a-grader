@@ -21,6 +21,9 @@ const Submission = require('../models/Submission.js');
 const GradingEvent = require('../models/GradingEvent.js');
 const AtRiskFlag = require('../models/AtRiskFlag.js');
 const RosterVault = require('../models/RosterVault.js');
+const AuditBatch = require('../models/AuditBatch.js');
+const User = require('../models/User.js');
+const { buildActivity, LEVELS } = require('../lib/validatorActivity.js');
 
 const router = express.Router();
 
@@ -618,6 +621,43 @@ router.post('/migration/purge-course-pii', async (req, res) => {
       deleted: { submissions: subs.deletedCount, flags: flags.deletedCount },
       note: 'Only PII-bearing records were removed; alias-only/clean records untouched. Re-run is a no-op.',
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/admin/stats/validator-activity?days=90
+// Per instructor: grading runs (date, course, assignment, papers, level counts,
+// audit agreement). Aliases only. Every query names its fields: studentName and
+// studentEmail are never read (test/validatorActivity.test.js).
+// ─────────────────────────────────────────────────────────────────────────────
+router.get('/stats/validator-activity', async (req, res) => {
+  try {
+    const days = clampDays(req.query.days, 90);
+    const from = daysAgo(days);
+    const levelSum = (l) => ({ $sum: { $cond: [{ $eq: ['$pLabel', l] }, 1, 0] } });
+    const [users, audits, recorded] = await Promise.all([
+      User.find({}, { name: 1, email: 1, linkedEmails: 1 }).lean(),
+      AuditBatch.find({ date: { $gte: from } })
+        .select('instructorId courseCode assignment date graded counts p12Audited p12Errors p34Audited p34Errors identityErrors items.alias items.graderLevel items.instructorLevel items.errorType -_id')
+        .lean(),
+      Submission.aggregate([
+        { $match: { createdAt: { $gte: from }, source: { $ne: 'checkpoint' } } },
+        { $project: { _id: 0, userId: 1, professorEmail: 1, courseCode: 1, assignmentName: 1, pLabel: 1, createdAt: 1 } },
+        {
+          $group: {
+            _id: {
+              userId: '$userId', professorEmail: '$professorEmail', courseCode: '$courseCode', assignmentName: '$assignmentName',
+              day: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TZ } },
+            },
+            ...Object.fromEntries(LEVELS.map((l) => [l, levelSum(l)])),
+          },
+        },
+        { $project: { _id: 0, userId: '$_id.userId', professorEmail: '$_id.professorEmail', courseCode: '$_id.courseCode', assignmentName: '$_id.assignmentName', day: '$_id.day', P4: 1, P3: 1, P2: 1, P1: 1 } },
+      ]),
+    ]);
+    res.json({ days, ...buildActivity({ users, audits, recorded, tz: TZ }) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

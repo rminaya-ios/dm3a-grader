@@ -80,7 +80,7 @@ export default function AdminDashboard() {
     setLoading(true);
     setError('');
     try {
-      const [overview, activity, byCourse, byUser, cost, risk, mastery] = await Promise.all([
+      const [overview, activity, byCourse, byUser, cost, risk, mastery, validators] = await Promise.all([
         apiGet('/stats/overview'),
         apiGet(`/stats/activity?days=${days}`),
         apiGet('/stats/by-course'),
@@ -88,8 +88,9 @@ export default function AdminDashboard() {
         apiGet(`/stats/cost?days=${days}`),
         apiGet(`/stats/risk?days=${days}`),
         apiGet('/stats/mastery'),
+        apiGet(`/stats/validator-activity?days=${days}`),
       ]);
-      setData({ overview, activity, byCourse, byUser, cost, risk, mastery });
+      setData({ overview, activity, byCourse, byUser, cost, risk, mastery, validators });
       setLastUpdated(new Date());
     } catch (e) {
       if (e.unauthorized) {
@@ -205,7 +206,7 @@ function Gate({ onSubmit, checking, error }) {
 
 // ── Main dashboard ────────────────────────────────────────────────────────────
 function Dashboard({ data, loading, error, lastUpdated, days, setDays, onRefresh, onSignOut }) {
-  const { overview, activity, byCourse, byUser, cost, risk, mastery } = data;
+  const { overview, activity, byCourse, byUser, cost, risk, mastery, validators } = data;
   const isEmpty = overview && overview.submissions && overview.submissions.allTime === 0;
 
   return (
@@ -262,6 +263,11 @@ function Dashboard({ data, loading, error, lastUpdated, days, setDays, onRefresh
           <ByUserTable rows={byUser ? byUser.professors : []} />
         </Panel>
       </div>
+
+      {/* Validator activity — per instructor, aliases only */}
+      <Panel title="Validator activity" subtitle={`Grading runs per instructor · last ${days} days · aliases only`}>
+        <ValidatorActivity data={validators} />
+      </Panel>
 
       {/* Row 4 — cost breakdown */}
       <Panel title="Cost breakdown" subtitle="Estimated — see Anthropic Console for billed amounts">
@@ -412,6 +418,85 @@ function ByCourseTable({ rows }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+// ── Validator activity ─────────────────────────────────────────────────────────
+// One table per instructor. Runs come from audits (with agreement) and from
+// Confirm & record (counts only). Audit items show aliases only; the server
+// replaces anything that isn't alias-shaped before it gets here.
+const fmtAgree = (r) => (r.agreement == null ? '—' : `${Math.round(r.agreement * 100)}% (${r.audited - r.levelErrors}/${r.audited})`);
+
+function ValidatorActivity({ data }) {
+  const [open, setOpen] = useState({});
+  const list = (data && data.instructors) || [];
+  if (list.length === 0) return <EmptyNote>No recorded or audited grading runs in this window.</EmptyNote>;
+  return (
+    <div style={{ textAlign: 'left' }}>
+      {list.map((ins) => (
+        <div key={ins.id || ins.email} style={{ marginBottom: 20 }}>
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>
+            {ins.name || ins.email}
+            {ins.name ? <span style={{ ...S.muted, fontWeight: 400 }}> · {ins.email}</span> : null}
+            {!ins.linked ? <span style={{ ...S.muted, fontWeight: 400 }}> · no account</span> : null}
+            <span style={{ ...S.muted, fontWeight: 400 }}> · {ins.runs.length} run{ins.runs.length === 1 ? '' : 's'}</span>
+          </div>
+          <div style={S.tableScroll}>
+            <table style={S.table}>
+              <thead>
+                <tr>
+                  <th style={S.th}>Date</th>
+                  <th style={S.th}>Course</th>
+                  <th style={S.th}>Assignment</th>
+                  <th style={S.thR}>Papers</th>
+                  {['P4', 'P3', 'P2', 'P1'].map((l) => <th key={l} style={{ ...S.thR, color: P_COLORS[l] }}>{l}</th>)}
+                  <th style={S.thR}>Agreement</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ins.runs.map((r, k) => {
+                  const id = `${ins.email}|${k}`;
+                  const canOpen = r.items && r.items.length > 0;
+                  return [
+                    <tr key={id} onClick={canOpen ? () => setOpen((o) => ({ ...o, [id]: !o[id] })) : undefined}
+                      className={canOpen ? 'dm3a-sortable' : undefined}>
+                      <td style={S.tdMono}>{r.date}</td>
+                      <td style={S.td}>{r.courseCode}</td>
+                      <td style={S.td}>{canOpen ? (open[id] ? '▾ ' : '▸ ') : ''}{r.assignment || '—'}</td>
+                      <td style={S.tdR}>{fmtInt(r.papers)}</td>
+                      {['P4', 'P3', 'P2', 'P1'].map((l) => <td key={l} style={S.tdR}>{fmtInt(r.counts[l])}</td>)}
+                      <td style={S.tdR}>{r.source === 'audit' ? fmtAgree(r) : <span style={S.muted}>not audited</span>}</td>
+                    </tr>,
+                    canOpen && open[id] ? (
+                      <tr key={`${id}-items`}>
+                        <td colSpan={9} style={{ ...S.td, background: 'var(--bg)' }}>
+                          <table style={S.table}>
+                            <thead>
+                              <tr><th style={S.th}>Alias</th><th style={S.th}>Grader</th><th style={S.th}>Instructor</th><th style={S.th}>Error</th></tr>
+                            </thead>
+                            <tbody>
+                              {r.items.map((it, j) => (
+                                <tr key={j}>
+                                  <td style={S.tdMono}>{it.alias}</td>
+                                  <td style={S.td}>{it.graderLevel || '—'}</td>
+                                  <td style={S.td}>{it.instructorLevel || '—'}</td>
+                                  <td style={S.td}>{it.errorType ? it.errorType.replace('_', ' ') : (it.graderLevel === it.instructorLevel ? 'agree' : '—')}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          {r.identityErrors ? <div style={{ ...S.muted, marginTop: 6 }}>Wrong-student errors: {r.identityErrors}</div> : null}
+                        </td>
+                      </tr>
+                    ) : null,
+                  ];
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
