@@ -302,30 +302,22 @@ router.get('/stats/by-course', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/stats/by-user', async (req, res) => {
   try {
-    const groupStage = (field) => [
+    // Instructors only. This used to return a second list grouped by studentEmail
+    // from legacy rows, which put real student emails on the admin dashboard. No
+    // student identity leaves this route (test/adminByUser.test.js).
+    const professors = await Submission.aggregate([
       {
         $group: {
-          _id: `$${field}`,
+          _id: '$professorEmail',
           submissions: { $sum: 1 },
           lastActive: { $max: '$createdAt' },
           estimatedCostUSD: { $sum: '$apiUsage.estimatedCostUSD' },
         },
       },
       { $sort: { estimatedCostUSD: -1, submissions: -1 } },
-    ];
-
-    const [professors, students] = await Promise.all([
-      Submission.aggregate([
-        ...groupStage('professorEmail'),
-        { $project: { _id: 0, professorEmail: '$_id', submissions: 1, lastActive: 1, estimatedCostUSD: 1 } },
-      ]),
-      Submission.aggregate([
-        ...groupStage('studentEmail'),
-        { $project: { _id: 0, studentEmail: '$_id', submissions: 1, lastActive: 1, estimatedCostUSD: 1 } },
-      ]),
+      { $project: { _id: 0, professorEmail: '$_id', submissions: 1, lastActive: 1, estimatedCostUSD: 1 } },
     ]);
-
-    res.json({ professors, students });
+    res.json({ professors });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
