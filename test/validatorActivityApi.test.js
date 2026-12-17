@@ -9,6 +9,7 @@ import { startRealServer, serverRequire as require } from './helpers/realServer.
 const mongoose = require('mongoose');
 const User = require('./models/User.js');
 const Submission = require('./models/Submission.js');
+const GradingEvent = require('./models/GradingEvent.js');
 
 const KEY = 'test-admin-key-' + 'v'.repeat(24);
 const ROSTER = [
@@ -40,6 +41,18 @@ before(async () => {
     // CheckPoint bridge rows are not grading runs.
     sub({ professorEmail: 'ana@demo.edu', alias: ROSTER[2].alias, source: 'checkpoint', assignmentName: 'In-class check' }),
   ]);
+  // Grading calls: signed in (ana, ben), not signed in, a gatekeeper call (not
+  // grading), and one before the `since` date used below.
+  const ev = (over) => ({ recordedVia: 'auto', submissionCount: 1, apiUsage: { estimatedCostUSD: 0.1 }, ...over });
+  await GradingEvent.create([
+    ev({ ownerId: ana._id, submissionCount: 3, apiUsage: { estimatedCostUSD: 0.3 } }),
+    ev({ ownerId: ana._id, submissionCount: 2, apiUsage: { estimatedCostUSD: 0.2 } }),
+    ev({ ownerId: ben._id }),
+    ev({ ownerId: null, submissionCount: 4, apiUsage: { estimatedCostUSD: 0.4 } }),
+    ev({ ownerId: ana._id, recordedVia: 'gatekeeper', submissionCount: 0, apiUsage: { estimatedCostUSD: 9 } }),
+  ]);
+  const old = await GradingEvent.create(ev({ ownerId: ana._id, submissionCount: 50 }));
+  await GradingEvent.collection.updateOne({ _id: old._id }, { $set: { createdAt: new Date('2020-03-01T15:00:00Z') } });
   // An audit written straight to the collection (bypassing the API's whitelist), with a
   // name where an alias belongs — the route must still not let it out.
   await mongoose.connection.db.collection('auditBatches').insertOne({
@@ -54,7 +67,7 @@ before(async () => {
 });
 after(async () => { await srv?.stop(); });
 
-const get = (key) => fetch(`${srv.base}/api/admin/stats/validator-activity?days=30`, { headers: key ? { 'x-admin-key': key } : {} });
+const get = (key, qs = '') => fetch(`${srv.base}/api/admin/stats/validator-activity?days=30${qs}`, { headers: key ? { 'x-admin-key': key } : {} });
 
 test('validator activity: owner-only', async () => {
   assert.equal((await get()).status, 401);
@@ -86,4 +99,24 @@ test('validator activity: no student name, email or username anywhere in the res
   const found = NEEDLES.filter((n) => text.includes(n.toLowerCase()));
   assert.deepEqual(found, [], 'student identity reached the admin page');
   assert.ok(!text.includes('@student.demo.edu'));
+});
+
+test('validator activity: papers graded this term per instructor, from the signed-in owner id', async () => {
+  const body = await (await get(KEY, '&since=2021-01-01')).json();
+  assert.equal(body.since, '2021-01-01');
+  const by = Object.fromEntries(body.instructors.map((i) => [i.email, i.semester]));
+  assert.equal(by['ana@demo.edu'].papers, 5, 'the gatekeeper call and the 2020 call are not counted');
+  assert.equal(by['ana@demo.edu'].calls, 2);
+  assert.ok(Math.abs(by['ana@demo.edu'].costUSD - 0.5) < 1e-9);
+  assert.equal(by['ben@demo.edu'].papers, 1);
+  assert.equal(body.notSignedIn.papers, 4);
+});
+
+test('validator activity: since defaults to the current term; an earlier since includes older calls', async () => {
+  const def = await (await get(KEY)).json();
+  assert.match(def.since, /^\d{4}-(01|06|08)-01$/);
+  const all = await (await get(KEY, '&since=2020-01-01')).json();
+  assert.equal(all.instructors.find((i) => i.email === 'ana@demo.edu').semester.papers, 55);
+  const bad = await (await get(KEY, '&since=yesterday')).json();
+  assert.equal(bad.since, def.since, 'a malformed since falls back to the default');
 });

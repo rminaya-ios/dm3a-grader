@@ -51,10 +51,13 @@ const gradingEventSchema = new mongoose.Schema(
     accessCode: { type: String, default: '', index: true },
     courseCode: { type: String, default: '' },
 
-    // Owning account (models/User.js; lib/owner.js), when known. The /grade
-    // request sends no session cookie today, so new events stay null unless a
-    // signed-in caller is seen; scripts/backfillOwner.js assigns history. Still
-    // identity-free: an instructor account, never a student.
+    // Owning account (models/User.js; lib/owner.js). /grade sends the sign-in
+    // cookie (App.jsx `credentials: "include"`, since 2026-11-02), so a grading
+    // call made while signed in carries the instructor's id; null = not signed in
+    // (students, trial users, a browser with no session). test/gradeOwner.test.js.
+    // scripts/backfillOwner.js assigned older history. Still identity-free: an
+    // instructor account, never a student. Counted per instructor on /admin
+    // (Validator activity).
     ownerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
   },
   {

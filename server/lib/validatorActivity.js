@@ -39,6 +39,14 @@ function agreementRate(b) {
   return 1 - ((b.p12Errors || 0) + (b.p34Errors || 0)) / audited;
 }
 
+// The current term's first day in the dashboard time zone, as YYYY-MM-DD:
+// Jan 1 (spring), Jun 1 (summer), Aug 1 (fall). The page lets the owner change it.
+function semesterStart(now = new Date(), tz = TZ) {
+  const [y, m] = dayKey(now, tz).split('-').map(Number);
+  const month = m >= 8 ? 8 : m >= 6 ? 6 : 1;
+  return `${y}-${String(month).padStart(2, '0')}-01`;
+}
+
 function safeAlias(alias, i) {
   const a = String(alias || '').trim().toUpperCase();
   return SAFE_ALIAS.test(a) ? a : `SUB-${i + 1}`;
@@ -49,7 +57,9 @@ function safeAlias(alias, i) {
 //             counts, p12Audited, p12Errors, p34Audited, p34Errors, identityErrors, items)
 // recorded:   grouped Submission rows: { userId, professorEmail, courseCode,
 //             assignmentName, day, P4, P3, P2, P1 }
-function buildActivity({ users = [], audits = [], recorded = [], tz = TZ } = {}) {
+// usage:      grouped GradingEvent rows since the semester start:
+//             { ownerId, papers, calls, costUSD } — ownerId null = not signed in
+function buildActivity({ users = [], audits = [], recorded = [], usage = [], tz = TZ } = {}) {
   const byEmail = new Map();
   const people = new Map();
   for (const u of users) {
@@ -107,10 +117,11 @@ function buildActivity({ users = [], audits = [], recorded = [], tz = TZ } = {})
       const p = people.get(owner);
       out.set(owner, {
         id: p ? p.id : null,
-        name: p ? p.name : '',
-        email: p ? p.email : owner.replace(/^unlinked:/, ''),
+        name: p ? p.name : owner.startsWith('unlinked:') ? '' : 'Account not found',
+        email: p ? p.email : owner.startsWith('unlinked:') ? owner.slice('unlinked:'.length) : '',
         linked: !!p,
         runs: [],
+        semester: { papers: 0, calls: 0, costUSD: 0 },
       });
     }
     return out.get(owner);
@@ -120,10 +131,18 @@ function buildActivity({ users = [], audits = [], recorded = [], tz = TZ } = {})
     entry(owner).runs.push(rest);
   }
 
+  let notSignedIn = { papers: 0, calls: 0, costUSD: 0 };
+  for (const u of usage) {
+    const t = { papers: Number(u.papers) || 0, calls: Number(u.calls) || 0, costUSD: Number(u.costUSD) || 0 };
+    if (!u.ownerId) { notSignedIn = t; continue; }
+    // An owner id with no account (deleted user) is still counted, under its id.
+    entry(String(u.ownerId)).semester = t;
+  }
+
   const instructors = [...out.values()];
   for (const i of instructors) i.runs.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : a.courseCode.localeCompare(b.courseCode)));
-  instructors.sort((a, b) => (b.runs.length - a.runs.length) || a.email.localeCompare(b.email));
-  return { instructors };
+  instructors.sort((a, b) => (b.semester.papers - a.semester.papers) || (b.runs.length - a.runs.length) || a.email.localeCompare(b.email));
+  return { instructors, notSignedIn };
 }
 
-module.exports = { buildActivity, agreementRate, dayKey, safeAlias, LEVELS, TZ };
+module.exports = { buildActivity, agreementRate, semesterStart, dayKey, safeAlias, LEVELS, TZ };

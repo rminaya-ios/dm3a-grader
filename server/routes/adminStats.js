@@ -23,7 +23,7 @@ const AtRiskFlag = require('../models/AtRiskFlag.js');
 const RosterVault = require('../models/RosterVault.js');
 const AuditBatch = require('../models/AuditBatch.js');
 const User = require('../models/User.js');
-const { buildActivity, LEVELS } = require('../lib/validatorActivity.js');
+const { buildActivity, semesterStart, LEVELS } = require('../lib/validatorActivity.js');
 
 const router = express.Router();
 
@@ -627,17 +627,20 @@ router.post('/migration/purge-course-pii', async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GET /api/admin/stats/validator-activity?days=90
+// GET /api/admin/stats/validator-activity?days=90&since=YYYY-MM-DD
 // Per instructor: grading runs (date, course, assignment, papers, level counts,
-// audit agreement). Aliases only. Every query names its fields: studentName and
+// audit agreement), and since `since` (default: the current term's first day)
+// papers graded, AI calls and estimated cost from GradingEvent.ownerId, which
+// /grade sets from the sign-in cookie. Aliases only. Every query names its fields: studentName and
 // studentEmail are never read (test/validatorActivity.test.js).
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/stats/validator-activity', async (req, res) => {
   try {
     const days = clampDays(req.query.days, 90);
     const from = daysAgo(days);
+    const since = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.since || '')) ? String(req.query.since) : semesterStart(new Date(), TZ);
     const levelSum = (l) => ({ $sum: { $cond: [{ $eq: ['$pLabel', l] }, 1, 0] } });
-    const [users, audits, recorded] = await Promise.all([
+    const [users, audits, recorded, usage] = await Promise.all([
       User.find({}, { name: 1, email: 1, linkedEmails: 1 }).lean(),
       AuditBatch.find({ date: { $gte: from } })
         .select('instructorId courseCode assignment date graded counts p12Audited p12Errors p34Audited p34Errors identityErrors items.alias items.graderLevel items.instructorLevel items.errorType -_id')
@@ -656,8 +659,16 @@ router.get('/stats/validator-activity', async (req, res) => {
         },
         { $project: { _id: 0, userId: '$_id.userId', professorEmail: '$_id.professorEmail', courseCode: '$_id.courseCode', assignmentName: '$_id.assignmentName', day: '$_id.day', P4: 1, P3: 1, P2: 1, P1: 1 } },
       ]),
+      // Grading calls only (not the Student Mode gatekeeper). The day is compared in the
+      // dashboard time zone so a term starts at local midnight, DST included.
+      GradingEvent.aggregate([
+        { $match: { recordedVia: 'auto', createdAt: { $gte: new Date(Date.parse(`${since}T00:00:00Z`) - 864e5) } } }, // index-friendly prefilter, a day early
+        { $match: { $expr: { $gte: [{ $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: TZ } }, since] } } },
+        { $group: { _id: '$ownerId', papers: { $sum: '$submissionCount' }, calls: { $sum: 1 }, costUSD: { $sum: '$apiUsage.estimatedCostUSD' } } },
+        { $project: { _id: 0, ownerId: '$_id', papers: 1, calls: 1, costUSD: 1 } },
+      ]),
     ]);
-    res.json({ days, ...buildActivity({ users, audits, recorded, tz: TZ }) });
+    res.json({ days, since, ...buildActivity({ users, audits, recorded, usage, tz: TZ }) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

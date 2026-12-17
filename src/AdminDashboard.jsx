@@ -53,6 +53,8 @@ export default function AdminDashboard() {
   const [checking, setChecking] = useState(false);
   const [gateError, setGateError] = useState('');
   const [days, setDays] = useState(30);
+  // Start of the "this term" totals on Validator activity; '' = the server's default.
+  const [since, setSince] = useState('');
 
   const [data, setData] = useState({});
   const [loading, setLoading] = useState(false);
@@ -88,7 +90,7 @@ export default function AdminDashboard() {
         apiGet(`/stats/cost?days=${days}`),
         apiGet(`/stats/risk?days=${days}`),
         apiGet('/stats/mastery'),
-        apiGet(`/stats/validator-activity?days=${days}`),
+        apiGet(`/stats/validator-activity?days=${days}${since ? `&since=${since}` : ''}`),
       ]);
       setData({ overview, activity, byCourse, byUser, cost, risk, mastery, validators });
       setLastUpdated(new Date());
@@ -104,7 +106,7 @@ export default function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [apiGet, days]);
+  }, [apiGet, days, since]);
 
   // Try to auth using a stored key on first mount.
   useEffect(() => {
@@ -166,6 +168,7 @@ export default function AdminDashboard() {
       lastUpdated={lastUpdated}
       days={days}
       setDays={setDays}
+      setSince={setSince}
       onRefresh={loadAll}
       onSignOut={() => {
         sessionStorage.removeItem(SESSION_KEY);
@@ -205,7 +208,7 @@ function Gate({ onSubmit, checking, error }) {
 }
 
 // ── Main dashboard ────────────────────────────────────────────────────────────
-function Dashboard({ data, loading, error, lastUpdated, days, setDays, onRefresh, onSignOut }) {
+function Dashboard({ data, loading, error, lastUpdated, days, setDays, setSince, onRefresh, onSignOut }) {
   const { overview, activity, byCourse, byUser, cost, risk, mastery, validators } = data;
   const isEmpty = overview && overview.submissions && overview.submissions.allTime === 0;
 
@@ -266,7 +269,7 @@ function Dashboard({ data, loading, error, lastUpdated, days, setDays, onRefresh
 
       {/* Validator activity — per instructor, aliases only */}
       <Panel title="Validator activity" subtitle={`Grading runs per instructor · last ${days} days · aliases only`}>
-        <ValidatorActivity data={validators} />
+        <ValidatorActivity data={validators} setSince={setSince} />
       </Panel>
 
       {/* Row 4 — cost breakdown */}
@@ -428,19 +431,34 @@ function ByCourseTable({ rows }) {
 // replaces anything that isn't alias-shaped before it gets here.
 const fmtAgree = (r) => (r.agreement == null ? '—' : `${Math.round(r.agreement * 100)}% (${r.audited - r.levelErrors}/${r.audited})`);
 
-function ValidatorActivity({ data }) {
+function ValidatorActivity({ data, setSince }) {
   const [open, setOpen] = useState({});
   const list = (data && data.instructors) || [];
-  if (list.length === 0) return <EmptyNote>No recorded or audited grading runs in this window.</EmptyNote>;
+  const anon = data && data.notSignedIn;
+  const sinceBar = data ? (
+    <div style={{ ...S.muted, marginBottom: 14, fontSize: 13 }}>
+      “This term” counts graded papers from{' '}
+      <input type="date" value={data.since || ''} onChange={(e) => e.target.value && setSince(e.target.value)}
+        style={{ font: 'inherit', color: 'var(--text)', background: 'var(--panel)', border: '1px solid var(--border)', borderRadius: 6, padding: '2px 6px' }} />
+      {' '}(signed-in grading calls).
+      {anon && anon.papers ? ` Not signed in: ${fmtInt(anon.papers)} papers · ${fmtUSD(anon.costUSD)} — students and runs where no instructor was signed in.` : ''}
+    </div>
+  ) : null;
+  if (list.length === 0) return <div style={{ textAlign: 'left' }}>{sinceBar}<EmptyNote>No grading activity in this window.</EmptyNote></div>;
   return (
     <div style={{ textAlign: 'left' }}>
+      {sinceBar}
       {list.map((ins) => (
         <div key={ins.id || ins.email} style={{ marginBottom: 20 }}>
           <div style={{ fontWeight: 600, marginBottom: 6 }}>
             {ins.name || ins.email}
             {ins.name ? <span style={{ ...S.muted, fontWeight: 400 }}> · {ins.email}</span> : null}
             {!ins.linked ? <span style={{ ...S.muted, fontWeight: 400 }}> · no account</span> : null}
-            <span style={{ ...S.muted, fontWeight: 400 }}> · {ins.runs.length} run{ins.runs.length === 1 ? '' : 's'}</span>
+            <span style={{ ...S.muted, fontWeight: 400 }}> · {ins.runs.length} run{ins.runs.length === 1 ? '' : 's'} listed</span>
+            <span style={{ ...S.muted, fontWeight: 400 }}>
+              {' '}· this term: <b style={{ color: 'var(--text)' }}>{fmtInt(ins.semester ? ins.semester.papers : 0)}</b> papers
+              {' '}· {fmtInt(ins.semester ? ins.semester.calls : 0)} call{ins.semester && ins.semester.calls === 1 ? '' : 's'} · {fmtUSD(ins.semester ? ins.semester.costUSD : 0)}
+            </span>
           </div>
           <div style={S.tableScroll}>
             <table style={S.table}>

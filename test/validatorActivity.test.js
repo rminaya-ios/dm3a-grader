@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { serverRequire as require } from './helpers/realServer.js';
 import { accuracyStats } from '../src/audit/auditLogic.js';
 
-const { buildActivity, agreementRate, dayKey, safeAlias } = require('./lib/validatorActivity.js');
+const { buildActivity, agreementRate, semesterStart, dayKey, safeAlias } = require('./lib/validatorActivity.js');
 
 const ANA = { _id: 'u1', name: 'Dr. Ana Prof', email: 'ana@demo.edu', linkedEmails: ['ana@school.demo.edu'] };
 const BEN = { _id: 'u2', name: 'Ben Prof', email: 'ben@demo.edu', linkedEmails: [] };
@@ -106,4 +106,39 @@ test('dates: a late-evening Eastern run stays on its Eastern day', () => {
 test('runs: newest first', () => {
   const { instructors } = buildActivity({ users: [ANA], recorded: [rec({ day: '2026-11-01' }), rec({ day: '2026-12-10' }), rec({ day: '2026-11-20' })] });
   assert.deepEqual(instructors[0].runs.map((r) => r.date), ['2026-12-10', '2026-11-20', '2026-11-01']);
+});
+
+test('semester: Jan 1 / Jun 1 / Aug 1, on the Eastern calendar', () => {
+  assert.equal(semesterStart(new Date('2026-12-17T12:00:00Z')), '2026-08-01');
+  assert.equal(semesterStart(new Date('2027-02-10T12:00:00Z')), '2027-01-01');
+  assert.equal(semesterStart(new Date('2027-07-04T12:00:00Z')), '2027-06-01');
+  // 02:00 UTC Jan 1 is still Dec 31 in New York ⇒ the fall term.
+  assert.equal(semesterStart(new Date('2027-01-01T02:00:00Z')), '2026-08-01');
+});
+
+test('usage: papers, calls and cost per instructor; not-signed-in kept separate', () => {
+  const { instructors, notSignedIn } = buildActivity({
+    users: [ANA, BEN],
+    recorded: [rec()],
+    usage: [
+      { ownerId: 'u1', papers: 40, calls: 12, costUSD: 3.5 },
+      { ownerId: 'u2', papers: 9, calls: 9, costUSD: 1.25 },
+      { ownerId: null, papers: 5, calls: 5, costUSD: 0.5 },
+    ],
+  });
+  const ana = instructors.find((i) => i.email === 'ana@demo.edu');
+  const ben = instructors.find((i) => i.email === 'ben@demo.edu');
+  assert.deepEqual(ana.semester, { papers: 40, calls: 12, costUSD: 3.5 });
+  assert.deepEqual(ben.semester, { papers: 9, calls: 9, costUSD: 1.25 });
+  assert.equal(ben.runs.length, 0, 'an instructor with usage but no listed runs still appears');
+  assert.deepEqual(notSignedIn, { papers: 5, calls: 5, costUSD: 0.5 });
+  assert.equal(instructors[0].email, 'ana@demo.edu', 'most papers first');
+});
+
+test('usage: an owner id with no account is shown as such, never as an email', () => {
+  const { instructors } = buildActivity({ users: [ANA], usage: [{ ownerId: 'gone', papers: 3, calls: 1, costUSD: 0.1 }] });
+  const ghost = instructors.find((i) => i.semester.papers === 3);
+  assert.equal(ghost.name, 'Account not found');
+  assert.equal(ghost.email, '');
+  assert.equal(ghost.linked, false);
 });
