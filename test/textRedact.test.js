@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   KIND_SCAN, KIND_TEXT_PDF, KIND_DOCX, KIND_BB_TEXT, KIND_BB_STUB, KIND_UNKNOWN,
-  isDigitalKind, classifyByName, pdfKindFromProfile,
+  isDigitalKind, classifyByName, pdfKindFromProfile, pageImageCoverage, PAGE_COVER_FRACTION,
   stripDocxXmlToText, htmlToText, parseBBSubmissionTxt,
   findRosterNameHits, redactRosterNames, redactionPathFor, parseBBFilename, identityLineValue,
   matchRosterByBBId,
@@ -48,6 +48,41 @@ test('text PDF: a short typed answer still counts as typed', () => {
   assert.equal(pdfKindFromProfile({ chars: 45, hasImages: false }), KIND_TEXT_PDF);
   // Below the floor there is nothing to grade as text — fall back to the scan path.
   assert.equal(pdfKindFromProfile({ chars: 5, hasImages: false }), KIND_SCAN);
+});
+
+test('text PDF: a typed paper with small figures is digital, not a scan', () => {
+  // A final-project white paper: lots of text, a few charts, no page-covering image.
+  assert.equal(pdfKindFromProfile({ chars: 19000, hasImages: true, scanPages: 0 }), KIND_TEXT_PDF);
+  // One page-covering image anywhere ⇒ the strict scan path.
+  assert.equal(pdfKindFromProfile({ chars: 19000, hasImages: true, scanPages: 1 }), KIND_SCAN);
+  // Coverage not measured (old probe / probe failure) ⇒ strict, as before.
+  assert.equal(pdfKindFromProfile({ chars: 19000, hasImages: true }), KIND_SCAN);
+  // Figures but almost no text ⇒ nothing to grade as text ⇒ scan.
+  assert.equal(pdfKindFromProfile({ chars: 10, hasImages: true, scanPages: 0 }), KIND_SCAN);
+});
+
+test('pageImageCoverage: full-page scan vs. a chart vs. a scan cut into strips', () => {
+  const OPS = { save: 10, restore: 11, transform: 12, paintFormXObjectBegin: 74, paintFormXObjectEnd: 75,
+    paintImageXObject: 85, paintJpegXObject: 82, paintInlineImageXObject: 86, paintImageMaskXObject: 83 };
+  const letter = 612 * 792;
+  // Phone scan: one image drawn over the whole page.
+  const scan = pageImageCoverage([OPS.save, OPS.transform, OPS.paintImageXObject, OPS.restore],
+    [[], [612, 0, 0, 792, 0, 0], ['img'], []], OPS, letter);
+  assert.ok(scan.coverage >= PAGE_COVER_FRACTION);
+  // A 300×200 chart: well under the threshold.
+  const chart = pageImageCoverage([OPS.save, OPS.transform, OPS.paintImageXObject, OPS.restore],
+    [[], [300, 0, 0, 200, 150, 300], ['img'], []], OPS, letter);
+  assert.equal(chart.images, 1);
+  assert.ok(chart.coverage < PAGE_COVER_FRACTION);
+  // Four horizontal strips, each a quarter page, inside a scaled form: still a scan.
+  const fn = [OPS.paintFormXObjectBegin], args = [[[2, 0, 0, 2, 0, 0], [0, 0, 306, 396]]];
+  for (let k = 0; k < 4; k++) { fn.push(OPS.save, OPS.transform, OPS.paintImageXObject, OPS.restore); args.push([], [306, 0, 0, 99, 0, 99 * k], ['s'], []); }
+  fn.push(OPS.paintFormXObjectEnd); args.push([]);
+  assert.ok(pageImageCoverage(fn, args, OPS, letter).coverage >= PAGE_COVER_FRACTION);
+  // Text-only page.
+  assert.deepEqual(pageImageCoverage([OPS.save, OPS.restore], [[], []], OPS, letter), { images: 0, coverage: 0, rects: [] });
+  // The chart's box is where it was drawn.
+  assert.deepEqual(chart.rects.map(({ x0, y0, x1, y1 }) => [x0, y0, x1, y1]), [[150, 300, 450, 500]]);
 });
 
 // ── TYPE 3: .docx ──────────────────────────────────────────────────────────

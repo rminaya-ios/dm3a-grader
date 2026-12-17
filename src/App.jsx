@@ -15,13 +15,13 @@ import { getRoster, putRoster } from "./blind/rosterApi.js";
 import { buildNameIndex } from "./blind/translate.js";
 import { findPlaintext } from "./blind/zeroPlaintext.js";
 import { assignPaper, holdAutoConflicts, duplicateAssignments, ALREADY_HAS_PAPER } from "./blind/paperGuard.js";
-import { redactNameZone, terminateRedactor } from "./blind/redact.js";
+import { redactNameZone, redactFigure, terminateRedactor } from "./blind/redact.js";
 import {
   KIND_SCAN, KIND_DOCX, KIND_BB_TEXT, KIND_BB_STUB, KIND_UNKNOWN, KIND_LABELS,
-  isDigitalKind, redactionPathFor, classifyByName, pdfKindFromProfile, parseBBFilename,
+  isDigitalKind, redactionPathFor, classifyByName, pdfKindFromProfile, pageImageCoverage, PAGE_COVER_FRACTION, parseBBFilename,
   stripDocxXmlToText, parseBBSubmissionTxt, identityLineValue, matchRosterByBBId,
   assertNoRosterIdentifiers,
-  redactRosterNames, requireVault, requireExtractedText,
+  redactRosterNames, requireVault, requireExtractedText, findRosterNameHits, redactionError,
 } from "./blind/textRedact.js";
 import LandingPage from "./LandingPage";
 // Student-facing rendering of an already-graded result (the instructor report
@@ -2535,7 +2535,9 @@ export default function DM3AGraderV5() {
   // A typed submission has no name zone to OCR, so it is redacted as text instead
   // (src/blind/textRedact.js holds the logic and the tests). These three functions are
   // the only browser-dependent part: get the characters out of the file.
-  const PDF_TEXT_MAX_PAGES = 8; // same page budget the BB image path uses
+  // Typed papers go as text, so a whole final-project paper fits easily (25 pages of
+  // text is a few thousand tokens; 25 page images would be several times that).
+  const PDF_TEXT_MAX_PAGES = 25;
 
   // Decode a text file, honouring a UTF-16 BOM — Blackboard writes some exports UTF-16.
   async function readTextFile(file) {
@@ -2550,30 +2552,65 @@ export default function DM3AGraderV5() {
   // adds an OCR text layer to a photograph of handwriting, and such a file must stay on
   // the image path or the handwritten name leaks. A probe failure reports as an image
   // page too, so the fallback is always the stricter path.
-  async function pdfTextProfile(file) {
+  //
+  // With { figures: true } (extraction, not the probe) each embedded image is cropped
+  // out of a rendered page and returned in `figures` — charts and StatCrunch tables are
+  // graded too. The caller OCR-checks every figure against the roster before sending.
+  const FIGURE_MIN_FRACTION = 0.015; // smaller than this is a logo or icon, not a figure
+  const FIGURE_MAX_PER_FILE = 20;
+  async function pdfTextProfile(file, { figures: wantFigures = false } = {}) {
     try {
       const pdfjsLib = await import("https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs");
       pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs";
       const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-      const IMAGE_OPS = new Set([
-        pdfjsLib.OPS.paintImageXObject, pdfjsLib.OPS.paintJpegXObject,
-        pdfjsLib.OPS.paintInlineImageXObject, pdfjsLib.OPS.paintImageMaskXObject,
-      ]);
-      let chars = 0, hasImages = false;
-      const lines = [];
+      // Every page is checked for images: a page whose images cover most of it is a
+      // scan (any such page ⇒ the whole file stays on the image path); smaller images
+      // are a typed paper's figures, which are left out and marked in the text.
+      let chars = 0, hasImages = false, scanPages = 0;
+      const lines = [], figures = [];
       const pages = Math.min(pdf.numPages, PDF_TEXT_MAX_PAGES);
       for (let pn = 1; pn <= pages; pn++) {
         const page = await pdf.getPage(pn);
         const content = await page.getTextContent();
         const pageText = (content.items || []).map((it) => it.str || "").join(" ").replace(/[ \t]{2,}/g, " ").trim();
-        if (pageText) lines.push(pageText);
         chars += pageText.replace(/\s/g, "").length;
-        if (!hasImages) {
-          const ops = await page.getOperatorList();
-          hasImages = (ops.fnArray || []).some((fn) => IMAGE_OPS.has(fn));
+        const ops = await page.getOperatorList();
+        const [x0, y0, x1, y1] = page.view || [0, 0, 0, 0];
+        const pageArea = Math.abs((x1 - x0) * (y1 - y0));
+        const { images, coverage, rects } = pageImageCoverage(ops.fnArray, ops.argsArray, pdfjsLib.OPS, pageArea);
+        if (images) hasImages = true;
+        if (coverage >= PAGE_COVER_FRACTION) scanPages++;
+        const notes = [];
+        const wanted = wantFigures ? rects.filter((r) => r.area >= FIGURE_MIN_FRACTION * pageArea) : [];
+        if (wanted.length && figures.length < FIGURE_MAX_PER_FILE) {
+          try {
+            const viewport = page.getViewport({ scale: 2 });
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+            for (const r of wanted) {
+              if (figures.length >= FIGURE_MAX_PER_FILE) break;
+              const [ax, ay, bx, by] = viewport.convertToViewportRectangle([r.x0, r.y0, r.x1, r.y1]);
+              const cx = Math.max(0, Math.floor(Math.min(ax, bx))), cy = Math.max(0, Math.floor(Math.min(ay, by)));
+              const cw = Math.min(canvas.width - cx, Math.ceil(Math.abs(bx - ax))), ch = Math.min(canvas.height - cy, Math.ceil(Math.abs(by - ay)));
+              if (cw < 20 || ch < 20) continue;
+              const k = Math.min(1, 1400 / Math.max(cw, ch));
+              const crop = document.createElement("canvas");
+              crop.width = Math.round(cw * k); crop.height = Math.round(ch * k);
+              crop.getContext("2d").drawImage(canvas, cx, cy, cw, ch, 0, 0, crop.width, crop.height);
+              figures.push({ page: pn, base64: crop.toDataURL("image/jpeg", 0.85).split(",")[1] });
+              notes.push(`[Figure ${figures.length} is on this page — sent as an image after the text]`);
+            }
+          } catch (e) {
+            console.warn(`[SUBMISSION TYPE] could not render the figures on page ${pn}:`, e && e.message);
+          }
         }
+        const skipped = images - notes.length;
+        if (skipped > 0) notes.push(`[${skipped} small image(s) on this page not included]`);
+        lines.push(`[Page ${pn} of ${pdf.numPages}]` + (notes.length ? " " + notes.join(" ") : "") + (pageText ? `\n${pageText}` : ""));
       }
-      return { chars, pages, hasImages, text: lines.join("\n\n") };
+      if (pdf.numPages > pages) lines.push(`[Pages ${pages + 1}–${pdf.numPages} not included: over the ${PDF_TEXT_MAX_PAGES}-page limit]`);
+      return { chars, pages, hasImages, scanPages, figures, text: lines.join("\n\n") };
     } catch (e) {
       console.warn("[SUBMISSION TYPE] PDF text probe failed — treating the file as a scan:", e && e.message);
       return { chars: 0, pages: 0, hasImages: true, text: "" };
@@ -2614,10 +2651,12 @@ export default function DM3AGraderV5() {
 
   // Pull the gradable text out of a digital file. Returns "" when there is none, which
   // the caller turns into the fail-closed "No text layer found" stop.
+  // Text PDFs also return their figures: { text, figures: [{ page, base64 }] }.
   async function extractDigitalText(file, kind) {
-    if (kind === KIND_DOCX) return docxToText(file);
-    if (kind === KIND_BB_TEXT) return parseBBSubmissionTxt(await readTextFile(file)).submissionText;
-    return (await pdfTextProfile(file)).text; // KIND_TEXT_PDF
+    if (kind === KIND_DOCX) return { text: await docxToText(file), figures: [] };
+    if (kind === KIND_BB_TEXT) return { text: parseBBSubmissionTxt(await readTextFile(file)).submissionText, figures: [] };
+    const p = await pdfTextProfile(file, { figures: true }); // KIND_TEXT_PDF
+    return { text: p.text, figures: p.figures || [] };
   }
 
   async function pdfToImages(file, maxPages = 16, maxDimension = 1200, quality = 0.75, onPages) {
@@ -3073,6 +3112,9 @@ work_present must be true ONLY when classification is HAS_WORK.`;
         // #37: typed submissions. `textParts` holds the already-redacted text; it is kept
         // separate from pageBlocks because only pixels go through the name-zone check.
         const textParts = [];
+        // Figures cut from typed PDFs (charts, tables). Roster-checked by OCR below,
+        // never by the name-zone heuristic, and sent after the typed text.
+        const figureBlocks = [];
         const unreadableForStudent = [];
         let textReplacements = 0;
         // #38: one entry per file — what it was detected as, which redaction path it took,
@@ -3111,7 +3153,7 @@ work_present must be true ONLY when classification is HAS_WORK.`;
             const kind = bbFileKinds[fileKindKey(f)] || await detectFileKind(f);
             const path = redactionPathFor(kind); // 'text' | 'name-zone' | 'none'
             if (path === "text") {
-              const extracted = await extractDigitalText(f, kind);
+              const { text: extracted, figures } = await extractDigitalText(f, kind);
               if (kind === KIND_BB_TEXT && !String(extracted).trim()) {
                 // Header-only .txt = Blackboard's metadata stub, not a submission (#25).
                 bbStubFiles.push(f.name);
@@ -3124,7 +3166,8 @@ work_present must be true ONLY when classification is HAS_WORK.`;
                 // (c.redactNames === false), logged so a deliberate skip is never silent.
                 console.log(`[REDACT TEXT] ${studentLabel} file ${fi + 1}: skipped — disabled by course setting`);
                 textParts.push({ kind, text: extracted });
-                dispatch.push({ file: f.name, kind, path: "text (opt-out — NOT redacted)", replacements: 0, size: `${extracted.length} chars` });
+                for (const fig of figures) figureBlocks.push({ ...fig, file: fi + 1 });
+                dispatch.push({ file: f.name, kind, path: "text (opt-out — NOT redacted)", replacements: 0, size: `${extracted.length} chars, ${figures.length} figure(s)` });
                 continue;
               }
               // FAIL CLOSED: no vault means no names to remove and no alias to put in.
@@ -3134,7 +3177,23 @@ work_present must be true ONLY when classification is HAS_WORK.`;
               console.log(`[REDACT TEXT] ${studentLabel} file ${fi + 1} (${kind}): ${replacements} name replacement(s) over ${safeText.length} chars`);
               textReplacements += replacements;
               textParts.push({ kind, text: safeText });
-              dispatch.push({ file: f.name, kind, path: "text", replacements, size: `${safeText.length} chars` });
+              // FAIL CLOSED: a figure that cannot be OCR-checked stops the run.
+              let figRedactions = 0;
+              for (const fig of figures) {
+                let r;
+                try {
+                  r = await Promise.race([
+                    redactFigure(fig.base64, (t) => findRosterNameHits(t, vault)),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error("OCR timed out")), REDACT_TIMEOUT_MS)),
+                  ]);
+                } catch (e) {
+                  throw redactionError(`Could not verify the name-zone redaction on a figure in ${KIND_LABELS[kind].label} file ${fi + 1} of ${studentLabel} (${e && e.message}).`);
+                }
+                figRedactions += r.redacted;
+                figureBlocks.push({ page: fig.page, base64: r.base64, file: fi + 1 });
+              }
+              console.log(`[REDACT FIGURES] ${studentLabel} file ${fi + 1}: ${figures.length} figure(s), ${figRedactions} region(s) covered`);
+              dispatch.push({ file: f.name, kind, path: "text", replacements: replacements + figRedactions, size: `${safeText.length} chars, ${figures.length} figure(s)` });
               continue;
             }
             if (kind === KIND_BB_STUB) {
@@ -3285,6 +3344,10 @@ Return a JSON array with exactly ONE student object.`;
         // position are unchanged — only the medium of the student work differs.
         const workBlocks = [
           ...textParts.map((tp) => ({ type: "text", text: tp.text })),
+          ...figureBlocks.flatMap((fg, k) => [
+            { type: "text", text: `[Figure ${k + 1} — from page ${fg.page} of the typed paper above]` },
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: fg.base64 } },
+          ]),
           ...pageBlocks,
         ];
         const contentBlocks = [

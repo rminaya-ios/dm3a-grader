@@ -153,11 +153,57 @@ export function classifyByName(name, mime = '') {
 // handwritten name in the pixels. Treating it as typed would skip the image check and
 // leak the name. So a PDF counts as typed only when it has text AND no page-covering
 // image; anything ambiguous falls back to 'scan', which is the stricter path.
+//
+// A typed paper with charts or screenshots (a final-project white paper) has images
+// too, but none of them covers the page. Those papers used to fall to the scan path,
+// where they were cut to 8 page images and run through the handwriting name-zone
+// check, which blacked out ordinary headings. So: when the probe measured coverage
+// (`scanPages` present), a PDF with text and NO page-covering image is typed, and
+// its figures are left out (they are never sent, so they cannot leak). A profile
+// without `scanPages` (old probe, or a probe failure) keeps the strict rule.
+export const PAGE_COVER_FRACTION = 0.6;
 export function pdfKindFromProfile(profile) {
   const chars = (profile && profile.chars) || 0;
   const hasImages = !!(profile && profile.hasImages);
-  if (hasImages) return KIND_SCAN;
+  const measured = profile && Number.isInteger(profile.scanPages);
+  if (hasImages && (!measured || profile.scanPages > 0)) return KIND_SCAN;
   return chars >= DIGITAL_TEXT_MIN_CHARS ? KIND_TEXT_PDF : KIND_SCAN;
+}
+
+// How much of one PDF page its images cover, from a pdf.js operator list. Images are
+// drawn as the unit square under the current transform, so each one covers
+// |a·d − b·c| of user space. Coverage is summed per page (a scanner that slices a
+// photo into strips still adds up to the whole page) and capped at 1.
+// `OPS` is pdfjsLib.OPS; `pageArea` is the page's width × height in user units.
+export function pageImageCoverage(fnArray, argsArray, OPS, pageArea) {
+  const IMAGE = new Set([OPS.paintImageXObject, OPS.paintJpegXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject]);
+  const mul = (m, n) => [
+    m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+  ];
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [];
+  let covered = 0, images = 0;
+  const rects = []; // each image's box in PDF user space, for cropping it out of a render
+  for (let i = 0; i < (fnArray || []).length; i++) {
+    const fn = fnArray[i], args = (argsArray && argsArray[i]) || [];
+    if (fn === OPS.save) stack.push(ctm);
+    else if (fn === OPS.restore) ctm = stack.pop() || ctm;
+    else if (fn === OPS.transform) ctm = mul(ctm, args);
+    else if (fn === OPS.paintFormXObjectBegin) { stack.push(ctm); if (Array.isArray(args[0]) && args[0].length === 6) ctm = mul(ctm, args[0]); }
+    else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+    else if (IMAGE.has(fn)) {
+      images++;
+      const a = Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]);
+      covered += a;
+      const xs = [ctm[4], ctm[0] + ctm[4], ctm[2] + ctm[4], ctm[0] + ctm[2] + ctm[4]];
+      const ys = [ctm[5], ctm[1] + ctm[5], ctm[3] + ctm[5], ctm[1] + ctm[3] + ctm[5]];
+      rects.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), area: a });
+    }
+  }
+  const area = Number(pageArea) > 0 ? Number(pageArea) : 1;
+  return { images, coverage: Math.min(1, covered / area), rects };
 }
 
 // ── Text extraction: the pure halves ───────────────────────────────────────

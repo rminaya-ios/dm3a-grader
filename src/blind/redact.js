@@ -136,16 +136,13 @@ export function mergeBoxes(regions) {
   return boxes;
 }
 
-// Return the name-like regions (bboxes) among OCR words. `pairMaxY` is the bottom of
-// the top band; the First/Last-pair heuristic is confined there, while the label rule
-// runs across the WHOLE frame (a label can sit anywhere on an angled phone-photo).
-export function findNameRegions(words, pairMaxY = Infinity) {
+// 1. Name-field label → redact the label and everything to its right on the line
+//    (the handwritten name follows the label). Whole-frame; strict (colon required)
+//    outside the band, loose (colon optional) inside it. Pass pairMaxY = -1 to
+//    require the colon everywhere.
+export function findLabelRegions(words, pairMaxY = Infinity) {
   const regions = [];
   const list = (words || []).filter((w) => w && w.bbox);
-
-  // 1. Name-field label → redact the label and everything to its right on the line
-  //    (the handwritten name follows the label). Whole-frame; strict (colon required)
-  //    outside the band, loose (colon optional) inside it.
   for (const w of list) {
     const inBand = w.bbox.y1 <= pairMaxY;
     if (!(inBand ? isNameLabelLoose(w.text) : isNameLabelStrict(w.text))) continue;
@@ -163,6 +160,15 @@ export function findNameRegions(words, pairMaxY = Infinity) {
     }
     regions.push(box);
   }
+  return regions;
+}
+
+// Return the name-like regions (bboxes) among OCR words. `pairMaxY` is the bottom of
+// the top band; the First/Last-pair heuristic is confined there, while the label rule
+// runs across the WHOLE frame (a label can sit anywhere on an angled phone-photo).
+export function findNameRegions(words, pairMaxY = Infinity) {
+  const regions = findLabelRegions(words, pairMaxY);
+  const list = (words || []).filter((w) => w && w.bbox);
 
   // 2. Two+ consecutive Capitalized alphabetic tokens (First Last) — a bare name with no
   //    label to anchor it. ONLY as a fallback when the (precise) label rule found nothing:
@@ -293,4 +299,50 @@ export async function redactNameZone(base64, alias) {
     if (typeof console !== 'undefined') console.warn('[redact] OCR/redaction error — aborting:', e && e.message);
     throw e;
   }
+}
+
+// ── Figures from typed papers (charts, StatCrunch tables, screenshots) ────────
+// A typed paper's text is checked against the roster as text. Its figures are pixels,
+// so they get OCR'd and checked against the SAME roster — never the First/Last-pair
+// heuristic above, which blacks out chart titles and axis labels ("Coffee
+// Consumption"). Only real roster names and "Name:" fields are covered.
+
+// Map roster-name hits in the words' joined text back to word boxes. `findHits(text)`
+// returns [{ index, length }] (textRedact.findRosterNameHits bound to the vault).
+export function findRosterWordRegions(words, findHits) {
+  const list = (words || []).filter((w) => w && w.bbox && w.text);
+  let text = '';
+  const spans = list.map((w) => { const start = text.length; text += w.text + ' '; return [start, start + w.text.length]; });
+  const regions = [];
+  for (const h of findHits(text) || []) {
+    const a = h.index, b = h.index + h.length;
+    const hit = list.filter((_, i) => spans[i][0] < b && spans[i][1] > a);
+    if (!hit.length) continue;
+    regions.push({
+      x0: Math.min(...hit.map((w) => w.bbox.x0)), y0: Math.min(...hit.map((w) => w.bbox.y0)),
+      x1: Math.max(...hit.map((w) => w.bbox.x1)), y1: Math.max(...hit.map((w) => w.bbox.y1)),
+    });
+  }
+  return regions;
+}
+
+// OCR one figure and black out roster names and "Name:" fields. A figure with no
+// readable words passes unchanged (no words ⇒ no name). FAIL CLOSED on any OCR or
+// decode error: the caller aborts rather than send an unchecked image.
+export async function redactFigure(base64, findHits) {
+  const img = await loadImage(base64);
+  const W = img.naturalWidth || img.width;
+  const H = img.naturalHeight || img.height;
+  if (!W || !H) throw new Error('figure did not decode — cannot verify it');
+  // Small chart text OCRs badly; read at ≥ 1600 px on the long edge.
+  const scale = Math.max(1, OCR_MAX_DIM / Math.max(W, H));
+  const { canvas } = rotatedCanvas(img, Math.round(W * scale), Math.round(H * scale), 0);
+  const { data } = await (await getWorker()).recognize(canvas, {}, { tsv: true });
+  const words = wordsFromTsv(data.tsv);
+  const found = mergeBoxes([...findLabelRegions(words, -1), ...findRosterWordRegions(words, findHits)]);
+  if (!found.length) return { base64, redacted: 0, words: words.length };
+  const inv = 1 / scale;
+  const { canvas: out, ctx } = rotatedCanvas(img, W, H, 0);
+  for (const r of found) paintBox(ctx, { x0: r.x0 * inv, y0: r.y0 * inv, x1: r.x1 * inv, y1: r.y1 * inv }, W, H, 'REDACTED');
+  return { base64: out.toDataURL('image/jpeg', 0.85).split(',')[1], redacted: found.length, words: words.length };
 }
