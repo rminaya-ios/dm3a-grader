@@ -2142,6 +2142,13 @@ export default function DM3AGraderV5() {
     loadAliasOnlyList(c).catch((e) => setVaultNote(`⚠ ${e.message}`));
   }, [activeCourseCode, courses, authUser, unlockedRosters]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Guided Courses page: Add Course's professor email starts as the signed-in
+  // account's email (refilled after each add). Classic is left exactly as it was.
+  useEffect(() => {
+    if (!showManageCourses || !authUser || !authUser.email || layoutOf(authUser) !== "guided") return;
+    if (!addProfessorEmail) setAddProfessorEmail(authUser.email);
+  }, [showManageCourses, authUser, addProfessorEmail]);
+
   // Guided Courses page: load each alias-only course's list (aliases only) so its
   // card can show how many cards are issued. Classic is left exactly as it was.
   useEffect(() => {
@@ -6081,13 +6088,15 @@ Return a JSON array with exactly ONE student object.`;
           return (<span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>{countBox("5")}
             <button type="button" style={main} disabled={vaultBusy} onClick={() => runVault(() => generateAliasOnlyCards(c, Number(aliasCardCount[c.courseCode] ?? "5")))}>Add cards</button></span>);
         case "import-csv":
-          return (<label style={{ ...main, cursor: "pointer", margin: 0, display: "inline-block" }}>📥 Import roster CSV
-            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => importBBRoster(c, f)); }} /></label>);
+          // A real button (same font and size as its neighbour) that opens the hidden picker.
+          return (<span>
+            <button type="button" style={main} disabled={vaultBusy} onClick={(e) => e.currentTarget.nextSibling.click()}>📥 Import roster CSV</button>
+            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => importBBRoster(c, f)); }} /></span>);
         case "make-alias-only":
           if (m.offer === "offer") {
             return (<span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
               <span style={{ fontSize: 12.5, color: "#5A5A55" }}>or no roster:</span>{countBox("30")}
-              <button type="button" style={small} disabled={vaultBusy}
+              <button type="button" style={main} disabled={vaultBusy}
                 onClick={() => { const n = Number(aliasCardCount[c.courseCode] ?? "30"); if (window.confirm(`Make ${c.courseCode} an alias-only course and generate ${n} alias cards?\n\nThis can't be undone: the course will never hold a roster, and it will refuse typed submissions.`)) runVault(() => generateAliasOnlyCards(c, n)); }}>
                 Make alias-only + cards</button></span>);
           }
