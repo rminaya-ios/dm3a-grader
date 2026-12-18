@@ -403,7 +403,6 @@ function ByCourseTable({ rows }) {
             <th style={S.thR}>Students</th>
             <th style={S.th}>P1–P4</th>
             <th style={S.thR}>Resub %</th>
-            <th style={S.thR}>Est. cost</th>
             <th style={S.thR}>Last active</th>
           </tr>
         </thead>
@@ -415,7 +414,6 @@ function ByCourseTable({ rows }) {
               <td style={S.tdR}>{fmtInt(r.distinctStudents)}</td>
               <td style={S.td}><PBars dist={r.pDistribution || {}} /></td>
               <td style={S.tdR}>{fmtPct(r.resubmissionRate)}</td>
-              <td style={S.tdR}>{fmtUSDorDash(r.estimatedCostUSD)}</td>
               <td style={S.tdR}>{fmtDate(r.lastActivity)}</td>
             </tr>
           ))}

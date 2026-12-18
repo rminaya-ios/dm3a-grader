@@ -236,12 +236,13 @@ router.get('/stats/by-course', async (req, res) => {
           $group: {
             _id: '$courseCode',
             submissions: { $sum: 1 },
-            students: { $addToSet: '$studentEmail' },
+            // Students are counted by alias (a number only). Blind submissions carry
+            // no studentEmail, so counting emails showed 0 for every course.
+            students: { $addToSet: { $ifNull: ['$alias', null] } },
             p1: { $sum: { $cond: [{ $eq: ['$pLabel', 'P1'] }, 1, 0] } },
             p2: { $sum: { $cond: [{ $eq: ['$pLabel', 'P2'] }, 1, 0] } },
             p3: { $sum: { $cond: [{ $eq: ['$pLabel', 'P3'] }, 1, 0] } },
             p4: { $sum: { $cond: [{ $eq: ['$pLabel', 'P4'] }, 1, 0] } },
-            estimatedCostUSD: { $sum: '$apiUsage.estimatedCostUSD' },
             lastActivity: { $max: '$createdAt' },
           },
         },
@@ -250,19 +251,22 @@ router.get('/stats/by-course', async (req, res) => {
             _id: 0,
             courseCode: '$_id',
             submissions: 1,
-            distinctStudents: { $size: '$students' },
+            distinctStudents: { $size: { $setDifference: ['$students', [null, '']] } },
             pDistribution: { P1: '$p1', P2: '$p2', P3: '$p3', P4: '$p4' },
-            estimatedCostUSD: 1,
+            // No cost column: cost is recorded on GradingEvent, which mostly lacks a
+            // course, so a per-course sum here would only ever be partial.
             lastActivity: 1,
           },
         },
         { $sort: { submissions: -1 } },
       ]),
-      // Resubmission rate: attempts beyond the first per (student, assignment).
+      // Resubmission rate: attempts beyond the first per (alias, assignment).
+      // Rows without an alias (old legacy rows) are left out rather than lumped together.
       Submission.aggregate([
+        { $match: { alias: { $exists: true, $nin: [null, ''] } } },
         {
           $group: {
-            _id: { course: '$courseCode', student: '$studentEmail', assignment: '$assignmentName' },
+            _id: { course: '$courseCode', alias: '$alias', assignment: '$assignmentName' },
             attempts: { $sum: 1 },
           },
         },
