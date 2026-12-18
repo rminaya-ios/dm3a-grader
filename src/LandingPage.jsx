@@ -78,7 +78,7 @@ const Btn = ({ children, onClick, variant = "primary", style = {} }) => {
 
 export default function LandingPage({ onSignIn, onStudentStart }) {
   const [email, setEmail] = useState("");
-  const [trialStatus, setTrialStatus] = useState("idle"); // idle | loading | success | error
+  const trialStatus = "idle"; // trials retired 2026-12-17; the form now opens sign-in
   const waitlistRef = useRef(null);
 
   useEffect(() => {
@@ -93,22 +93,9 @@ export default function LandingPage({ onSignIn, onStudentStart }) {
   const scrollToWaitlist = () =>
     waitlistRef.current?.scrollIntoView({ behavior: "smooth" });
 
-  const handleTrialRequest = async () => {
-    if (!email || !email.includes("@")) return;
-    setTrialStatus("loading");
-    try {
-      const res = await fetch("https://dm3a-grader-production.up.railway.app/request-trial", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email })
-      });
-      const data = await res.json();
-      if (data.success) { setTrialStatus("success"); }
-      else { setTrialStatus("error"); }
-    } catch {
-      setTrialStatus("error");
-    }
-  };
+  // Trial passwords were retired on 2026-12-17: "Start Free Trial" now opens sign-in,
+  // where a new instructor creates a free account.
+  const handleTrialRequest = () => onSignIn();
 
   const body = {
     fontFamily: "'DM Sans', sans-serif",
