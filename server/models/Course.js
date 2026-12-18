@@ -55,6 +55,12 @@ const courseSchema = new mongoose.Schema(
     // matching the fail-closed default in App.jsx (`c.redactNames !== false`).
     redactNames: { type: Boolean, default: true },
 
+    // Alias-only course (outside validators): no roster is ever uploaded. Its roster
+    // v2 record holds { alias } entries only — routes/roster.js refuses any other
+    // field — and the Grader refuses typed submissions for it, because typed text can
+    // only be checked for names against a roster (src/blind/aliasOnly.js).
+    aliasOnly: { type: Boolean, default: false },
+
     // Which DM3A dimensions a STUDENT's self-check is scored on for this course.
     // The instructor owns this; /code-check hands it to the student flow so a
     // student checking a true/false quiz is not scored on Work Shown they were
@@ -83,6 +89,7 @@ courseSchema.methods.toPublic = function toPublic() {
     vaulted: !!this.vaulted,
     vaultUpdatedAt: this.vaultUpdatedAt,
     redactNames: this.redactNames !== false,
+    aliasOnly: !!this.aliasOnly,
     studentDims: {
       conceptualUnderstanding: this.studentDims?.conceptualUnderstanding !== false,
       problemSolving:          this.studentDims?.problemSolving !== false,

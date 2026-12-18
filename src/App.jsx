@@ -12,6 +12,7 @@ import { diffRoster } from "./blind/rosterDiff.js";
 import { detectAliasCsvColumns, readAliasCsvRow, mergeAliasRestore, filterRosterRows } from "./blind/rosterMerge.js";
 import { buildAliasMatchReport, renderAliasMatchReport, migrationBlockers } from "./blind/aliasVerify.js";
 import { getRoster, putRoster } from "./blind/rosterApi.js";
+import { ALIAS_ONLY_MAX, isAliasOnlyCourse, isAliasOnlyRoster, makeAliasOnlyRoster, entryIdentity, typedPositions, typedRefusalMessage } from "./blind/aliasOnly.js";
 import { buildNameIndex } from "./blind/translate.js";
 import { findPlaintext } from "./blind/zeroPlaintext.js";
 import { assignPaper, holdAutoConflicts, duplicateAssignments, ALREADY_HAS_PAPER } from "./blind/paperGuard.js";
@@ -809,6 +810,7 @@ export default function DM3AGraderV5() {
   const [vaultNote, setVaultNote] = useState("");
   const [securePass, setSecurePass] = useState({}); // courseCode -> passphrase input (secure action)
   const [viewAliases, setViewAliases] = useState(null); // #21: courseCode whose alias table is shown
+  const [aliasCardCount, setAliasCardCount] = useState({}); // alias-only: courseCode -> "N" typed in the box
   // "Trust this device" (blind/deviceTrust.js) — automation browser only. The
   // trusted copies live in IndexedDB; this is just which courses have one, and
   // why a trusted unlock was refused (course code -> plain-English reason).
@@ -968,6 +970,7 @@ export default function DM3AGraderV5() {
           vaulted: !!c.vaulted,
           vaultUpdatedAt: c.vaultUpdatedAt || null,
           redactNames: c.redactNames !== false,
+          ...(c.aliasOnly ? { aliasOnly: true } : {}),
         })
       )
     )
@@ -1009,6 +1012,7 @@ export default function DM3AGraderV5() {
         vaulted: !!c.vaulted,
         vaultUpdatedAt: c.vaultUpdatedAt || null,
         redactNames: c.redactNames !== false,
+        aliasOnly: !!c.aliasOnly,
         roster: [],
       }));
       setCourses(withRoster);
@@ -1057,6 +1061,7 @@ export default function DM3AGraderV5() {
           vaulted: !!c.vaulted,
           vaultUpdatedAt: c.vaultUpdatedAt || null,
           redactNames: c.redactNames !== false,
+          ...(c.aliasOnly ? { aliasOnly: true } : {}),
         }));
       if (!payload.length) {
         setCourseSyncNote("No courses found in this browser to import.");
@@ -1434,7 +1439,10 @@ export default function DM3AGraderV5() {
     [unlockedRosters, activeCourseCode]
   );
   const namesUnlocked = !!unlockedRosters[activeCourseCode];
-  const activeVaulted = isVaulted(courseByCode(activeCourseCode));
+  // An alias-only course is graded exactly like a secured one: alias matching, alias-only
+  // recording, alias report labels. Its "roster" is the { alias } list from the server.
+  const activeVaulted = isVaulted(courseByCode(activeCourseCode)) || isAliasOnlyCourse(courseByCode(activeCourseCode));
+  const activeAliasOnly = isAliasOnlyCourse(courseByCode(activeCourseCode));
   const activeVaultedLocked = activeVaulted && !namesUnlocked;
   // A known alias renders as the real name once unlocked; anything else (a real
   // name from a legacy course, or an unknown value) passes through unchanged.
@@ -1932,17 +1940,98 @@ export default function DM3AGraderV5() {
 
   // #21: print alias cards for an UNLOCKED course (read the codes to distribute).
   async function printAliasCards(course) {
-    const roster = unlockedRosters[course.courseCode] || [];
-    if (!roster.length) { setVaultNote("Unlock this course first to view/print alias cards."); return; }
+    let roster = unlockedRosters[course.courseCode] || [];
+    if (!roster.length && isAliasOnlyCourse(course)) roster = (await loadAliasOnlyList(course)) || [];
+    if (!roster.length) {
+      setVaultNote(isAliasOnlyCourse(course) ? "No alias cards have been generated for this course yet." : "Unlock this course first to view/print alias cards.");
+      return;
+    }
+    await downloadAliasCards(course, roster, `${course.courseCode}-alias-cards.pdf`);
+  }
+
+  async function downloadAliasCards(course, list, filename) {
     const { buildAliasCardPdf } = await import("./blind/aliasCardPdf.js");
-    const bytes = await buildAliasCardPdf(course.courseCode, roster, course.vaultCreatedAt);
+    const bytes = await buildAliasCardPdf(course.courseCode, list, course.vaultCreatedAt);
     const blob = new Blob([bytes], { type: "application/pdf" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${course.courseCode}-alias-cards.pdf`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  // ── Alias-only courses (outside validators; src/blind/aliasOnly.js) ──────────
+  // No roster is ever uploaded. The course's list is { alias } entries only, stored
+  // with the account (roster v2) so it follows the instructor across devices with no
+  // passphrase. Loading it puts it where a secured course's unlocked roster goes, so
+  // alias matching, Confirm & record and report labels all use the secured-course paths.
+  async function loadAliasOnlyList(course) {
+    if (!isAliasOnlyCourse(course)) return null;
+    if (!course.id) throw new Error(`${course.courseCode} isn't linked to your account yet. Sign out and back in to sync your courses, then try again.`);
+    const back = await getRoster(course.id, { via: "grader" });
+    const list = back && Array.isArray(back.students) ? back.students : [];
+    if (!list.length) return [];
+    if (!isAliasOnlyRoster(list)) {
+      throw new Error(`${course.courseCode}'s stored list holds more than aliases, so it was not loaded as an alias-only course. This needs looking at.`);
+    }
+    setUnlockedRosters((m) => ({ ...m, [course.courseCode]: list }));
+    bumpVault(); // re-run Confirm Students matching
+    return list;
+  }
+
+  // Generate `count` new alias cards (first time, or "add more"). Issued aliases are
+  // kept exactly — the server refuses any write that would drop one.
+  async function generateAliasOnlyCards(course, count) {
+    const code = course.courseCode;
+    if (!authUser) throw new Error("Sign in to your account to use an alias-only course — its aliases are stored with your account.");
+    if (!course.id) throw new Error(`${code} isn't linked to your account yet. Sign out and back in to sync your courses, then try again.`);
+    if (isVaulted(course) || serverVaultSeen[code] || (course.roster || []).length) {
+      throw new Error(`${code} already has a student roster, so it can't become an alias-only course. Use a new course code for alias-only grading.`);
+    }
+    let existing = unlockedRosters[code];
+    if (!existing) {
+      const back = await getRoster(course.id, { via: "grader" });
+      existing = back && Array.isArray(back.students) ? back.students : [];
+    }
+    const { students, added } = makeAliasOnlyRoster(code, count, existing); // throws if `existing` holds names
+    // Flag the course FIRST, so the server's alias-only rule (no field but `alias`)
+    // already applies to the write below.
+    if (!course.aliasOnly) await authApi.saveCourse(code, { aliasOnly: true });
+    await putRoster(course.id, students, { via: "grader" });
+    const back = await getRoster(course.id, { via: "grader" });
+    const got = (back && back.students ? back.students : []).map((x) => x.alias).join("|");
+    if (got !== students.map((x) => x.alias).join("|")) {
+      throw new Error("The alias list did not read back identically, so no cards were printed. Try again; nothing already issued was changed.");
+    }
+    persistCourses(courses.map((c) => (c.courseCode === code ? { ...c, aliasOnly: true, roster: [] } : c)));
+    setUnlockedRosters((m) => ({ ...m, [code]: students }));
+    bumpVault();
+    if (activeCourseCode === code) setActiveRoster(students);
+    setAliasCardCount((m) => { const n = { ...m }; delete n[code]; return n; });
+    await downloadAliasCards(course, added, `${code}-alias-cards-${existing.length + 1}-to-${students.length}.pdf`);
+    setVaultNote(
+      `${code}: ${added.length} alias card${added.length === 1 ? "" : "s"} generated (${students.length} in total). ` +
+      `The PDF of the new cards has downloaded. No student names are stored for this course.`
+    );
+  }
+
+  // Pre-flight for an alias-only course: typed work can't be checked for names without
+  // a roster, so it is refused before anything is converted or sent. `groups` is one
+  // list of files per submission. Returns the message to show, or "" when all clear.
+  async function aliasOnlyTypedRefusal(groups, noun) {
+    const kinds = [];
+    for (const files of groups) {
+      const ks = [];
+      for (const f of files) {
+        let k = bbFileKinds[fileKindKey(f)];
+        if (!k) { try { k = await detectFileKind(f); } catch { k = KIND_SCAN; } }
+        ks.push(k);
+      }
+      kinds.push(ks);
+    }
+    const pos = typedPositions(kinds);
+    return pos.length ? typedRefusalMessage(activeCourseCode, pos, noun) : "";
   }
 
   // Purge a course's server vault + in-memory copies (per-course purge button).
@@ -2018,6 +2107,16 @@ export default function DM3AGraderV5() {
     const profile = courses.find((c) => c.courseCode === activeCourseCode);
     setActiveRoster(unlockedRosters[activeCourseCode] || (profile ? profile.roster || [] : []));
   }, [unlockedRosters, activeCourseCode, courses]);
+
+  // Alias-only course selected: load its alias list once (no passphrase involved). A
+  // failure only leaves a note — the results screen offers "Load alias list" again.
+  const aliasListTried = useRef(new Set());
+  useEffect(() => {
+    const c = courseByCode(activeCourseCode);
+    if (!authUser || !isAliasOnlyCourse(c) || unlockedRosters[c.courseCode] || aliasListTried.current.has(c.courseCode)) return;
+    aliasListTried.current.add(c.courseCode);
+    loadAliasOnlyList(c).catch((e) => setVaultNote(`⚠ ${e.message}`));
+  }, [activeCourseCode, courses, authUser, unlockedRosters]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Finding #16 (1): persist the active session — BLIND-SAFE. Only for a
   // vaulted course (results are alias-keyed by construction), and only if a
@@ -2176,6 +2275,10 @@ export default function DM3AGraderV5() {
     // Graceful gate: a secured course must be unlocked before we can map names.
     // Show the inline unlock prompt (a doorway) rather than silently recording nothing.
     const activeCourse = courseByCode(activeCourseCode);
+    if (isAliasOnlyCourse(activeCourse) && !unlockedRosters[activeCourseCode]) {
+      setTrackingNote(`Load the alias list for ${activeCourseCode} first (button above), then click “Confirm & record” again.`);
+      return;
+    }
     if (isVaulted(activeCourse) && !unlockedRosters[activeCourseCode]) {
       openUnlock(
         activeCourseCode,
@@ -3027,6 +3130,10 @@ work_present must be true ONLY when classification is HAS_WORK.`;
     // Grade each BB group sequentially using individual files mode
     console.log('[BB GROUPS START] preview-screen Grade All button clicked');
     if (!retrySubIds && !confirmCourseSelected()) return;
+    if (!retrySubIds && activeAliasOnly) {
+      const refusal = await aliasOnlyTypedRefusal(bbGroups.map((g) => g.files.map((item) => item.file)), "student");
+      if (refusal) { setError(refusal); return; }
+    }
     console.log('[BB GROUPS]', JSON.stringify(bbGroups.map(g => ({ id: g.studentId, n: g.files.length }))));
     setStep("grading");
     setLoading(true);
@@ -3493,6 +3600,10 @@ Return a JSON array with exactly ONE student object.`;
       return;
     }
     if (!retrySubIds && !confirmCourseSelected()) return;
+    if (!retrySubIds && activeAliasOnly) {
+      const refusal = await aliasOnlyTypedRefusal(studentFiles.map((f) => [f]), "file");
+      if (refusal) { setError(refusal); return; }
+    }
     setError("");
     setPageNotes([]); // #18: fresh page-usage notes per grade run
     setAnswerKeyPages(null); // #20
@@ -4440,17 +4551,9 @@ Return a JSON array with exactly ONE student object.`;
     const confirmedAlias = (i >= 0 && studentMapping[i]) ? studentMapping[i] : (isBBLabel ? "" : raw);
     const roster = unlockedRosters[activeCourseCode] || [];
     const m = confirmedAlias ? roster.find((r) => normalizeAlias(r.alias) === normalizeAlias(confirmedAlias)) : null;
-    if (m) {
-      let lastName = m.lastName || "", firstName = m.firstName || "";
-      if (!lastName && !firstName) {
-        const full = String(m.studentName || "").trim();
-        if (full.includes(",")) { const [l, f] = full.split(","); lastName = l.trim(); firstName = (f || "").trim(); }
-        else { const p = full.split(/\s+/); lastName = p[p.length - 1] || ""; firstName = p.slice(0, -1).join(" "); }
-      }
-      const realName = m.studentName || `${firstName} ${lastName}`.trim();
-      const display = (namesUnlocked && !projectorMode) ? `${realName} (${m.alias})` : m.alias; // #42
-      return { resolved: true, realName, safeLabel: m.alias, alias: m.alias, lastName, firstName, display };
-    }
+    // #42 projector rule and the alias-only case (no name: the alias alone) live in
+    // entryIdentity (src/blind/aliasOnly.js), where they are unit-tested.
+    if (m) return entryIdentity(m, { namesUnlocked, projectorMode });
     // Vaulted but unmapped: an alias if we somehow have one, else a NEUTRAL label — never `raw`.
     const alias = (confirmedAlias && !isBBLabel) ? confirmedAlias : "";
     const safe = alias || submissionLabel;
@@ -4470,6 +4573,7 @@ Return a JSON array with exactly ONE student object.`;
     const tier = effectiveOverall(student, ov);
     const id = reportIdentity(student, index);
     const san = (s) => String(s || "").replace(/\s+/g, "_").replace(/[^a-zA-Z0-9_-]/g, "") || "NA";
+    if (id.resolved && id.named === false) return `${san(id.alias)}_${kind}.pdf`; // alias-only course
     if (id.resolved) return `${san(id.lastName)}_${san(id.firstName)}_${san(id.alias)}_${kind}.pdf`;
     // Vaulted-but-unresolved: alias or "Submission_N" — NEVER the BB filename. (#28/#30)
     if (activeVaulted) return `${san(id.safeLabel)}_${kind}.pdf`;
@@ -5347,7 +5451,9 @@ Return a JSON array with exactly ONE student object.`;
                       <div style={{ fontSize: 12, color: "#5A5A55" }}>
                         {c.professorEmail || "(no email)"} · {isVaulted(c)
                           ? <span style={{ color: "#0F6E56", fontWeight: 700 }}>🔒 secured</span>
-                          : `${(c.roster?.length || 0)} students`}
+                          : isAliasOnlyCourse(c)
+                            ? <span style={{ color: "#185FA5", fontWeight: 700 }}>alias-only{unlockedRosters[c.courseCode] ? ` · ${unlockedRosters[c.courseCode].length} cards` : ""}</span>
+                            : `${(c.roster?.length || 0)} students`}
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 6 }}>
@@ -5551,8 +5657,71 @@ Return a JSON array with exactly ONE student object.`;
                           </div>
                         )}
                       </div>
+                    ) : isAliasOnlyCourse(c) ? (
+                      /* Alias-only course: no roster was ever uploaded. Only aliases exist. */
+                      <div style={{ fontSize: 12, textAlign: "left" }}>
+                        <div style={{ color: "#185FA5", fontWeight: 700 }}>Alias-only course · no student names stored</div>
+                        <div style={{ color: "#5A5A55", marginTop: 3 }}>
+                          {unlockedRosters[c.courseCode]
+                            ? `${unlockedRosters[c.courseCode].length} alias cards issued.`
+                            : "Alias list not loaded in this browser yet."}{" "}
+                          Grades scanned or photographed work only; typed submissions are refused.
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+                          {!unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => loadAliasOnlyList(c))}>Load alias list</button>
+                          )}
+                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print all alias cards</button>
+                          {unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>
+                              {viewAliases === c.courseCode ? "Hide aliases" : "👁 View aliases"}
+                            </button>
+                          )}
+                          <span style={{ color: "#5A5A55", marginLeft: 6 }}>Add</span>
+                          <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards to add"
+                            value={aliasCardCount[c.courseCode] ?? "5"}
+                            onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
+                            style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
+                          <button type="button" style={{ ...styles.btn, padding: "5px 10px", fontSize: 12 }} disabled={vaultBusy}
+                            onClick={() => runVault(() => generateAliasOnlyCards(c, Number(aliasCardCount[c.courseCode] ?? "5")))}>
+                            more cards
+                          </button>
+                        </div>
+                        <div style={{ color: "#888", marginTop: 4 }}>Cards already handed out never change. New cards are added to the list and printed on their own.</div>
+                        {viewAliases === c.courseCode && unlockedRosters[c.courseCode] && (
+                          <div style={{ marginTop: 8, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6, padding: "6px 8px", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: "2px 12px", fontFamily: "monospace", color: "#2860C8", fontSize: 12, textAlign: "left" }}>
+                            {unlockedRosters[c.courseCode].map((x) => <span key={x.alias} style={{ whiteSpace: "nowrap" }}>{x.alias}</span>)}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div style={{ fontSize: 12 }}>
+                        {/* Alias-only offer: only for a course with no roster anywhere. */}
+                        {!(c.roster?.length) && !serverVaultSeen[c.courseCode] && (
+                          <div style={{ background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "8px 10px", marginBottom: 10, textAlign: "left" }}>
+                            <div style={{ fontWeight: 700, color: "#185FA5" }}>No roster? Make this an alias-only course</div>
+                            <div style={{ color: "#5A5A55", marginTop: 3 }}>
+                              Print anonymous alias cards and hand one to each student. No names are uploaded or stored.
+                              Alias-only courses grade scanned or photographed work only — typed submissions are refused,
+                              because without a roster they can't be checked for names.
+                            </div>
+                            {!authUser || !c.id ? (
+                              <div style={{ color: "#854F0B", marginTop: 6 }}>Sign in to your account (and let your courses sync) to use alias-only mode — the aliases are stored with your account.</div>
+                            ) : (
+                              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+                                <span>Generate</span>
+                                <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards"
+                                  value={aliasCardCount[c.courseCode] ?? "30"}
+                                  onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
+                                  style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
+                                <button type="button" style={{ ...styles.btn, padding: "5px 12px", fontSize: 12 }} disabled={vaultBusy}
+                                  onClick={() => { const n = Number(aliasCardCount[c.courseCode] ?? "30"); if (window.confirm(`Make ${c.courseCode} an alias-only course and generate ${n} alias cards?\n\nThis can't be undone: the course will never hold a roster, and it will refuse typed submissions.`)) runVault(() => generateAliasOnlyCards(c, n)); }}>
+                                  alias cards
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         {/* #9: BB Grade Center CSV import — the canonical roster source. */}
                         <div style={{ marginBottom: 8 }}>
                           <label style={{ ...styles.btnOutline, padding: "4px 10px", fontSize: 12, cursor: "pointer", margin: 0, display: "inline-block" }}>
@@ -6083,7 +6252,7 @@ Return a JSON array with exactly ONE student object.`;
                 title="One student-facing PDF per student, same file naming — a whole class at once.">
                 {generatingStudentReports ? "Generating student reports…" : "👤 Student Reports (all)"}
               </button>
-              {activeVaulted && namesUnlocked && (
+              {activeVaulted && namesUnlocked && !activeAliasOnly && (
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "#5A5A55" }}
                   title="Blind reports are alias-only by default. Enable to print the real name for in-person handback. Files are renamed LastName_FirstName_ALIAS_Report.pdf either way.">
                   <input type="checkbox" checked={includeNameOnReport} onChange={e => setIncludeNameOnReport(e.target.checked)} />
@@ -6153,7 +6322,17 @@ Return a JSON array with exactly ONE student object.`;
         </div>
 
         {/* Blind Grading (Part B): names locked → show aliases + unlock prompt */}
-        {!isStudentMode && activeVaultedLocked && results.length >= 1 && (
+        {!isStudentMode && activeVaultedLocked && activeAliasOnly && results.length >= 1 && (
+          <div style={styles.card}>
+            <div style={{ fontSize: 14, fontWeight: 600 }}>The alias list for {activeCourseCode} isn't loaded</div>
+            <p style={{ margin: "6px 0 10px", fontSize: 13, color: "#5A5A55" }}>
+              Graded work is labeled by the alias each student wrote. Load the course's alias list to match papers and record results.
+            </p>
+            {vaultNote && <div style={{ fontSize: 12.5, color: "#854F0B", marginBottom: 8 }}>{vaultNote}</div>}
+            <button type="button" style={styles.btn} disabled={vaultBusy} onClick={() => runVault(() => loadAliasOnlyList(courseByCode(activeCourseCode)))}>Load alias list</button>
+          </div>
+        )}
+        {!isStudentMode && activeVaultedLocked && !activeAliasOnly && results.length >= 1 && (
           <div style={styles.card}>
             <div style={{ fontSize: 14, fontWeight: 600 }}>🔒 Names for {activeCourseCode} are locked</div>
             <p style={{ margin: "6px 0 10px", fontSize: 13, color: "#5A5A55" }}>
@@ -6259,7 +6438,7 @@ Return a JSON array with exactly ONE student object.`;
                       <option key={ri} value={activeVaulted ? r.alias : r.studentEmail}>
                         {projectorMode
                           ? (activeVaulted ? r.alias : `Student ${ri + 1}`) /* #42 */
-                          : (activeVaulted ? `${r.studentName} (${r.alias})` : `${r.studentName} — ${r.studentEmail}`)}
+                          : (activeVaulted ? (r.studentName ? `${r.studentName} (${r.alias})` : r.alias) : `${r.studentName} — ${r.studentEmail}`)}
                       </option>
                     ))}
                   </select>
@@ -6443,7 +6622,7 @@ Return a JSON array with exactly ONE student object.`;
         })()}
 
         {/* Blackboard export (Blind Grading, Part D) — vaulted + unlocked only */}
-        {!isStudentMode && activeVaulted && namesUnlocked && results.length >= 1 && (
+        {!isStudentMode && activeVaulted && namesUnlocked && !activeAliasOnly && results.length >= 1 && (
           <Suspense fallback={null}>
             <BBExport
               results={results}

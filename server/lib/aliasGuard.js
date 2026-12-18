@@ -83,8 +83,17 @@ function checkAliasesPreserved(before, after) {
   const seen = new Set();
   let added = 0;
 
+  // Alias-only entries (an alias-only course, src/blind/aliasOnly.js) have no name,
+  // username or id to match on — the alias IS the identity. Without this, removing one
+  // would read as "a student left" and an issued card could silently stop matching.
+  const hasIdentity = (s) => !!(entryName(s) || (s && s.bbUsername) || (s && s.studentId));
+  const bareByAlias = new Map();
+  for (const was of prior) {
+    if (was && was.alias && !hasIdentity(was)) bareByAlias.set(aliasKey(was.alias), was);
+  }
+
   for (const s of next) {
-    const was = findPrior(prior, idx, s);
+    const was = findPrior(prior, idx, s) || (!hasIdentity(s) && s && s.alias ? bareByAlias.get(aliasKey(s.alias)) : null) || null;
     if (!was) { added++; continue; }
     seen.add(was);
     const from = was.alias, to = s.alias;
@@ -92,7 +101,11 @@ function checkAliasesPreserved(before, after) {
     else if (from && !to) violations.push({ student: entryLabel(s), from, to: '(removed)' });
   }
 
-  const dropped = prior.filter((was) => !seen.has(was)).map((was) => ({ student: entryLabel(was), alias: was.alias || '' }));
+  for (const was of bareByAlias.values()) {
+    if (!seen.has(was)) violations.push({ student: was.alias, from: was.alias, to: '(removed)' });
+  }
+  const dropped = prior.filter((was) => !seen.has(was) && !bareByAlias.has(aliasKey(was.alias)))
+    .map((was) => ({ student: entryLabel(was), alias: was.alias || '' }));
   return { ok: violations.length === 0, violations, dropped, added };
 }
 

@@ -63,7 +63,7 @@ async function ownCourse(req) {
   if (!mongoose.isValidObjectId(courseId)) return null;
   const userId = getOwnerId(req);
   if (!userId) return null;
-  return Course.findOne({ _id: courseId, userId }, { courseCode: 1 }).lean();
+  return Course.findOne({ _id: courseId, userId }, { courseCode: 1, aliasOnly: 1 }).lean();
 }
 
 const notYours = (res) => res.status(404).json({ error: 'No such course in your account.' });
@@ -131,6 +131,15 @@ router.put('/:courseId', async (req, res) => {
     }
     if (Buffer.byteLength(JSON.stringify(req.body)) > MAX_BODY_BYTES) {
       return res.status(413).json({ error: 'Roster payload is too large.' });
+    }
+    // An alias-only course holds { alias } and nothing else — no name, email,
+    // username or id can enter it, whatever the client sends.
+    if (course.aliasOnly) {
+      const bad = students.findIndex((st) => !st || typeof st !== 'object' || typeof st.alias !== 'string'
+        || !st.alias.trim() || Object.keys(st).some((k) => k !== 'alias'));
+      if (bad !== -1) {
+        return res.status(400).json({ error: `This is an alias-only course: every entry must be an alias and nothing else (entry ${bad + 1} is not).` });
+      }
     }
     const dupes = duplicateAliases(students);
     if (dupes.length) {

@@ -37,6 +37,9 @@ function sanitize(body) {
   if (body.vaulted !== undefined) out.vaulted = !!body.vaulted;
   if (body.vaultUpdatedAt !== undefined) out.vaultUpdatedAt = body.vaultUpdatedAt ? new Date(body.vaultUpdatedAt) : null;
   if (body.redactNames !== undefined) out.redactNames = body.redactNames !== false;
+  // One-way: a course can become alias-only but never stop being one here. A stale
+  // browser copy that says `false` must not reopen the course to a named roster.
+  if (body.aliasOnly === true) out.aliasOnly = true;
   if (body.studentDims && typeof body.studentDims === 'object') {
     out.studentDims = {
       conceptualUnderstanding: body.studentDims.conceptualUnderstanding !== false,
