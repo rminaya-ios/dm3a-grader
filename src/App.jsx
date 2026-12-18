@@ -12,7 +12,7 @@ import { diffRoster } from "./blind/rosterDiff.js";
 import { detectAliasCsvColumns, readAliasCsvRow, mergeAliasRestore, filterRosterRows } from "./blind/rosterMerge.js";
 import { buildAliasMatchReport, renderAliasMatchReport, migrationBlockers } from "./blind/aliasVerify.js";
 import { getRoster, putRoster } from "./blind/rosterApi.js";
-import { ALIAS_ONLY_MAX, isAliasOnlyCourse, isAliasOnlyRoster, makeAliasOnlyRoster, entryIdentity, typedPositions, typedRefusalMessage } from "./blind/aliasOnly.js";
+import { ALIAS_ONLY_MAX, aliasOnlyOfferState, assertMayBecomeAliasOnly, isAliasOnlyCourse, isAliasOnlyRoster, makeAliasOnlyRoster, entryIdentity, typedPositions, typedRefusalMessage } from "./blind/aliasOnly.js";
 import { buildNameIndex } from "./blind/translate.js";
 import { findPlaintext } from "./blind/zeroPlaintext.js";
 import { assignPaper, holdAutoConflicts, duplicateAssignments, ALREADY_HAS_PAPER } from "./blind/paperGuard.js";
@@ -1986,13 +1986,17 @@ export default function DM3AGraderV5() {
     const code = course.courseCode;
     if (!authUser) throw new Error("Sign in to your account to use an alias-only course — its aliases are stored with your account.");
     if (!course.id) throw new Error(`${code} isn't linked to your account yet. Sign out and back in to sync your courses, then try again.`);
-    if (isVaulted(course) || serverVaultSeen[code] || (course.roster || []).length) {
-      throw new Error(`${code} already has a student roster, so it can't become an alias-only course. Use a new course code for alias-only grading.`);
-    }
-    let existing = unlockedRosters[code];
+    let existing = course.aliasOnly ? unlockedRosters[code] : null;
     if (!existing) {
       const back = await getRoster(course.id, { via: "grader" });
       existing = back && Array.isArray(back.students) ? back.students : [];
+    }
+    if (!course.aliasOnly) {
+      // Fresh lookups, made now — not the ones Manage Courses made when it opened.
+      let vault;
+      try { vault = await getVault(code); }
+      catch { throw new Error(`Couldn't check whether ${code} already has a secured roster, so nothing was changed. Try again.`); }
+      assertMayBecomeAliasOnly({ course, vault, rosterStudents: existing });
     }
     const { students, added } = makeAliasOnlyRoster(code, count, existing); // throws if `existing` holds names
     // Flag the course FIRST, so the server's alias-only rule (no field but `alias`)
@@ -2392,7 +2396,7 @@ export default function DM3AGraderV5() {
         if (c.vaulted || serverVaultSeen[c.courseCode] !== undefined) continue;
         let found = false;
         try { found = !!(await getVault(c.courseCode)); }
-        catch { found = false; } // offline / server error: claim nothing either way
+        catch { found = null; } // offline / server error: unknown — claim nothing either way
         if (cancelled) return;
         setServerVaultSeen((m) => ({ ...m, [c.courseCode]: found }));
       }
@@ -5696,8 +5700,12 @@ Return a JSON array with exactly ONE student object.`;
                       </div>
                     ) : (
                       <div style={{ fontSize: 12 }}>
-                        {/* Alias-only offer: only for a course with no roster anywhere. */}
-                        {!(c.roster?.length) && !serverVaultSeen[c.courseCode] && (
+                        {/* Alias-only offer: only on a definite "no roster anywhere" (aliasOnlyOfferState). */}
+                        {(() => { const st = aliasOnlyOfferState({ course: c, vaultSeen: serverVaultSeen[c.courseCode], signedIn: !!authUser }); return st === "hidden" ? null : st === "checking" ? (
+                          <div style={{ color: "#888", marginBottom: 10, textAlign: "left" }}>Checking whether this course already has a roster…</div>
+                        ) : st === "check-failed" ? (
+                          <div style={{ color: "#854F0B", marginBottom: 10, textAlign: "left" }}>Couldn't check whether this course already has a roster, so alias-only mode isn't offered. Close and reopen Manage Courses to try again.</div>
+                        ) : (
                           <div style={{ background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "8px 10px", marginBottom: 10, textAlign: "left" }}>
                             <div style={{ fontWeight: 700, color: "#185FA5" }}>No roster? Make this an alias-only course</div>
                             <div style={{ color: "#5A5A55", marginTop: 3 }}>
@@ -5721,7 +5729,7 @@ Return a JSON array with exactly ONE student object.`;
                               </div>
                             )}
                           </div>
-                        )}
+                        ); })()}
                         {/* #9: BB Grade Center CSV import — the canonical roster source. */}
                         <div style={{ marginBottom: 8 }}>
                           <label style={{ ...styles.btnOutline, padding: "4px 10px", fontSize: 12, cursor: "pointer", margin: 0, display: "inline-block" }}>

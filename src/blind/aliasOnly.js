@@ -104,3 +104,28 @@ export function typedRefusalMessage(courseCode, positions, noun = 'file') {
     `Remove ${many ? 'those' : 'that'} ${noun}${many ? 's' : ''} and grade the rest, or ask the student${many ? 's' : ''} to write the alias on paper and submit a scan or photo.`
   );
 }
+
+// Whether Manage Courses may offer "make this alias-only" for a course, given what
+// the page knows. `vaultSeen` is the passphrase-vault lookup for this course:
+// undefined = not back yet, null = the lookup failed, true/false = the answer.
+// The offer is shown ONLY on a definite "no vault" — never while unsure.
+export function aliasOnlyOfferState({ course, vaultSeen, signedIn }) {
+  if (!course || course.vaulted || course.aliasOnly || (course.roster || []).length) return 'hidden';
+  if (vaultSeen === true) return 'hidden';
+  if (!signedIn || !course.id) return 'sign-in';
+  if (vaultSeen === undefined) return 'checking';
+  if (vaultSeen === null) return 'check-failed';
+  return 'offer';
+}
+
+// The check Generate runs itself, immediately before flagging a course, from fresh
+// lookups (not the page's earlier ones). Throws the refusal; returns nothing.
+export function assertMayBecomeAliasOnly({ course, vault, rosterStudents }) {
+  const code = course && course.courseCode;
+  if (course && course.vaulted) throw new Error(`${code} is a secured course with a roster, so it can't become alias-only.`);
+  if ((course && course.roster || []).length) throw new Error(`${code} has student names on this device, so it can't become alias-only.`);
+  if (vault) throw new Error(`${code} has a passphrase-secured roster on the server, so it can't become alias-only.`);
+  if ((rosterStudents || []).some((s) => !isAliasOnlyEntry(s))) {
+    throw new Error(`${code} has a roster with student details on the server, so it can't become alias-only.`);
+  }
+}

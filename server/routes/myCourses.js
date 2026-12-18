@@ -19,6 +19,7 @@ const express = require('express');
 const Course = require('../models/Course.js');
 const { requireAuth } = require('../lib/auth.js');
 const { getOwnerId } = require('../lib/owner.js');
+const { aliasOnlyConflict } = require('../lib/aliasOnlyGuard.js');
 
 const router = express.Router();
 
@@ -84,7 +85,12 @@ router.post('/', async (req, res) => {
       return res.status(409).json({ error: 'You already have a course with that code.' });
     }
 
-    const course = await Course.create({ userId: getOwnerId(req), courseCode, ...sanitize(req.body || {}) });
+    const fields = sanitize(req.body || {});
+    if (fields.aliasOnly) {
+      const refusal = await aliasOnlyConflict({ ownerId: getOwnerId(req), courseCode, course: null, body: req.body || {} });
+      if (refusal) return res.status(409).json({ error: refusal, aliasOnlyRefused: true });
+    }
+    const course = await Course.create({ userId: getOwnerId(req), courseCode, ...fields });
     res.status(201).json({ course: course.toPublic() });
   } catch (err) {
     if (err && err.code === 11000) {
@@ -115,7 +121,12 @@ router.post('/import', async (req, res) => {
       const courseCode = normalizeCode(raw?.courseCode);
       if (!courseCode || existing.has(courseCode)) { skipped++; continue; }
       try {
-        await Course.create({ userId: getOwnerId(req), courseCode, ...sanitize(raw || {}) });
+        const fields = sanitize(raw || {});
+        // A course that already has a roster somewhere is imported, but never as alias-only.
+        if (fields.aliasOnly && await aliasOnlyConflict({ ownerId: getOwnerId(req), courseCode, course: null, body: raw || {} })) {
+          delete fields.aliasOnly;
+        }
+        await Course.create({ userId: getOwnerId(req), courseCode, ...fields });
         existing.add(courseCode);
         imported++;
       } catch (e) {
@@ -141,9 +152,18 @@ router.put('/:courseCode', async (req, res) => {
     const courseCode = normalizeCode(req.params.courseCode);
     if (!courseCode) return res.status(400).json({ error: 'courseCode required' });
 
+    const fields = sanitize(req.body || {});
+    if (fields.aliasOnly) {
+      const current = await Course.findOne({ userId: getOwnerId(req), courseCode }).lean();
+      // Already alias-only: a re-sync, nothing new to check.
+      if (!(current && current.aliasOnly)) {
+        const refusal = await aliasOnlyConflict({ ownerId: getOwnerId(req), courseCode, course: current, body: req.body || {} });
+        if (refusal) return res.status(409).json({ error: refusal, aliasOnlyRefused: true });
+      }
+    }
     const course = await Course.findOneAndUpdate(
       { userId: getOwnerId(req), courseCode },
-      { $set: sanitize(req.body || {}), $setOnInsert: { userId: getOwnerId(req), courseCode } },
+      { $set: fields, $setOnInsert: { userId: getOwnerId(req), courseCode } },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
     res.json({ course: course.toPublic() });

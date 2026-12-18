@@ -70,6 +70,12 @@ router.put('/:id/roster-vault', requireAuth, piiGuard, async (req, res) => {
     const ok = await authorizeVault(req, res, 'PUT');
     if (!ok) return;
 
+    // An alias-only course holds aliases only (lib/aliasOnlyGuard.js); a passphrase
+    // vault of names must never be added beside its alias list.
+    if (await Course.exists({ userId: ok.userId, courseCode: ok.courseId, aliasOnly: true })) {
+      return res.status(409).json({ error: `${ok.courseId} is an alias-only course, so it can't hold a secured roster.` });
+    }
+
     // The filter only matches a vault this account owns or an ownerless one it
     // was just allowed to claim, so a race can't overwrite someone else's.
     const doc = await RosterVault.findOneAndUpdate(

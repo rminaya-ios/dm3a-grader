@@ -7,7 +7,7 @@ import { PDFDocument } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   ALIAS_ONLY_MAX, isAliasOnlyCourse, isAliasOnlyRoster, extraFieldsOf, makeAliasOnlyRoster,
-  entryIdentity, typedPositions, typedRefusalMessage,
+  entryIdentity, typedPositions, typedRefusalMessage, aliasOnlyOfferState, assertMayBecomeAliasOnly,
 } from '../src/blind/aliasOnly.js';
 import { buildAliasCardPdf } from '../src/blind/aliasCardPdf.js';
 import { ALIAS_ALPHABET, coursePrefix } from '../src/blind/alias.js';
@@ -142,4 +142,27 @@ test('server rule: named rosters behave exactly as before', () => {
   const left = checkAliasesPreserved(before, [before[0]]);
   assert.equal(left.ok, true, 'a named student leaving is still a drop, not a violation');
   assert.deepEqual(left.dropped, [{ student: 'Bruno Sample', alias: 'M-CD45' }]);
+});
+
+test('the alias-only offer appears only on a definite "no roster anywhere"', () => {
+  const empty = { courseCode: 'NEW1', id: 'abc', roster: [] };
+  assert.equal(aliasOnlyOfferState({ course: empty, vaultSeen: false, signedIn: true }), 'offer');
+  assert.equal(aliasOnlyOfferState({ course: empty, vaultSeen: undefined, signedIn: true }), 'checking', 'lookup not back yet');
+  assert.equal(aliasOnlyOfferState({ course: empty, vaultSeen: null, signedIn: true }), 'check-failed', 'lookup failed');
+  assert.equal(aliasOnlyOfferState({ course: empty, vaultSeen: true, signedIn: true }), 'hidden', 'a vault exists');
+  assert.equal(aliasOnlyOfferState({ course: { ...empty, vaulted: true }, vaultSeen: false, signedIn: true }), 'hidden');
+  assert.equal(aliasOnlyOfferState({ course: { ...empty, aliasOnly: true }, vaultSeen: false, signedIn: true }), 'hidden');
+  assert.equal(aliasOnlyOfferState({ course: { ...empty, roster: [{ studentName: 'A' }] }, vaultSeen: false, signedIn: true }), 'hidden');
+  assert.equal(aliasOnlyOfferState({ course: empty, vaultSeen: false, signedIn: false }), 'sign-in');
+  assert.equal(aliasOnlyOfferState({ course: { ...empty, id: '' }, vaultSeen: false, signedIn: true }), 'sign-in');
+});
+
+test('Generate refuses from its own fresh lookups', () => {
+  const c = { courseCode: 'NEW1', roster: [] };
+  assert.doesNotThrow(() => assertMayBecomeAliasOnly({ course: c, vault: null, rosterStudents: [] }));
+  assert.doesNotThrow(() => assertMayBecomeAliasOnly({ course: c, vault: null, rosterStudents: [{ alias: 'NEW1-AB23' }] }));
+  assert.throws(() => assertMayBecomeAliasOnly({ course: c, vault: { blob: {} }, rosterStudents: [] }), /passphrase-secured/);
+  assert.throws(() => assertMayBecomeAliasOnly({ course: c, vault: null, rosterStudents: [{ alias: 'X-1', studentName: 'Ada' }] }), /student details/);
+  assert.throws(() => assertMayBecomeAliasOnly({ course: { ...c, vaulted: true }, vault: null }), /secured course/);
+  assert.throws(() => assertMayBecomeAliasOnly({ course: { ...c, roster: [{ studentName: 'A' }] }, vault: null }), /names on this device/);
 });
