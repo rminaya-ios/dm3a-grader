@@ -46,6 +46,22 @@ const userSchema = new mongoose.Schema(
       trim: true,
     },
 
+    // Setup-screen layout (src/setupLayout.js). Accounts that existed before the
+    // Guided layout read as 'classic' (the schema default), so nobody's screen changes
+    // under them; routes/auth.js /register creates new accounts as 'guided'.
+    layout: {
+      type: String,
+      enum: ['classic', 'guided'],
+      default: 'classic',
+    },
+
+    // When the Course Coverage pop-up was first dismissed. Set once; the pop-up is
+    // then never opened automatically again (the button still opens it).
+    coverageGuideSeenAt: {
+      type: Date,
+      default: null,
+    },
+
     // ── Password reset (routes/auth.js) ──────────────────────────────────────
     // SHA-256 of the token that was emailed; the raw token exists only in the
     // user's inbox. Cleared on use so a link is strictly single-use.
@@ -74,6 +90,8 @@ userSchema.methods.toPublic = function toPublic() {
     name: this.name || '',
     linkedEmails: this.linkedEmails || [],
     createdAt: this.createdAt,
+    layout: this.layout === 'guided' ? 'guided' : 'classic',
+    coverageGuideSeenAt: this.coverageGuideSeenAt || null,
   };
 };
 

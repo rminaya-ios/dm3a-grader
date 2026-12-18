@@ -73,6 +73,9 @@ export const resetPassword = (token, password) =>
 // ── Account-scoped courses ───────────────────────────────────────────────────
 export const listCourses = () => call('/api/my/courses');
 
+// The signed-in account's display preferences ({ layout, coverageGuideSeen }).
+export const savePrefs = (fields) => call('/api/auth/me/prefs', { method: 'PUT', body: fields });
+
 export const saveCourse = (courseCode, fields) =>
   call(`/api/my/courses/${encodeURIComponent(courseCode)}`, { method: 'PUT', body: fields });
 

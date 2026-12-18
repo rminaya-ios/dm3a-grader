@@ -77,7 +77,8 @@ router.post('/register', async (req, res) => {
       return res.status(409).json({ error: 'An account with that email already exists. Try signing in instead.' });
     }
 
-    const user = await User.create({ email, passwordHash: await hashPassword(password), name });
+    // New accounts start in the Guided layout; existing ones stay Classic (models/User.js).
+    const user = await User.create({ email, passwordHash: await hashPassword(password), name, layout: 'guided' });
     setSessionCookie(res, { uid: String(user._id), email: user.email });
     console.log(`[auth] account created: ${email}`); // address only — never the password
     return res.status(201).json({ user: user.toPublic() });
@@ -145,6 +146,30 @@ router.get('/me', async (req, res) => {
   } catch (err) {
     console.error('[auth] me error:', err.message);
     return res.json({ user: null, legacy: false });
+  }
+});
+
+// ── PUT /api/auth/me/prefs ───────────────────────────────────────────────────
+// The signed-in account's own display preferences. Allow-listed fields only:
+//   layout: 'classic' | 'guided'
+//   coverageGuideSeen: true   — records the first dismissal; never cleared here
+router.put('/me/prefs', async (req, res) => {
+  try {
+    const session = readSession(req);
+    if (!session || session.legacy || !session.uid) return res.status(401).json({ error: 'Sign in to your account first.' });
+    const user = await User.findById(session.uid);
+    if (!user) return res.status(401).json({ error: 'Sign in to your account first.' });
+    const body = req.body || {};
+    if (body.layout !== undefined) {
+      if (body.layout !== 'classic' && body.layout !== 'guided') return res.status(400).json({ error: "layout must be 'classic' or 'guided'." });
+      user.layout = body.layout;
+    }
+    if (body.coverageGuideSeen === true && !user.coverageGuideSeenAt) user.coverageGuideSeenAt = new Date();
+    await user.save();
+    return res.json({ user: user.toPublic() });
+  } catch (err) {
+    console.error('[auth] prefs error:', err.message);
+    return res.status(500).json({ error: 'Could not save your preferences.' });
   }
 });
 

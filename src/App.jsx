@@ -12,6 +12,7 @@ import { diffRoster } from "./blind/rosterDiff.js";
 import { detectAliasCsvColumns, readAliasCsvRow, mergeAliasRestore, filterRosterRows } from "./blind/rosterMerge.js";
 import { buildAliasMatchReport, renderAliasMatchReport, migrationBlockers } from "./blind/aliasVerify.js";
 import { getRoster, putRoster } from "./blind/rosterApi.js";
+import { layoutOf, courseCardModel, confirmsDanger } from "./setupLayout.js";
 import { ALIAS_ONLY_MAX, aliasOnlyOfferState, assertMayBecomeAliasOnly, isAliasOnlyCourse, isAliasOnlyRoster, makeAliasOnlyRoster, entryIdentity, typedPositions, typedRefusalMessage } from "./blind/aliasOnly.js";
 import { buildNameIndex } from "./blind/translate.js";
 import { findPlaintext } from "./blind/zeroPlaintext.js";
@@ -1029,8 +1030,27 @@ export default function DM3AGraderV5() {
     setAuthUser(user || null);
     setAuthLegacy(!!legacy);
     setStep("setup");
-    setShowTierGuide(true);
+    // Course Coverage opens on its own once per account (src/setupLayout.js); the
+    // header button still opens it any time.
+    setShowTierGuide(!(user && user.coverageGuideSeenAt));
     if (user) loadAccountCourses();
+  }
+
+  // Closing Course Coverage records the first dismissal on the account, once.
+  function closeTierGuide() {
+    setShowTierGuide(false);
+    if (authUser && !authUser.coverageGuideSeenAt) {
+      setAuthUser((u) => (u ? { ...u, coverageGuideSeenAt: new Date().toISOString() } : u));
+      authApi.savePrefs({ coverageGuideSeen: true }).catch(() => { /* best effort: worst case it shows once more */ });
+    }
+  }
+
+  // Classic ⇄ Guided (src/setupLayout.js). Saved on the account; applies at once.
+  async function switchLayout(next) {
+    setAuthUser((u) => (u ? { ...u, layout: next } : u));
+    setShowManageCourses(false);
+    try { const r = await authApi.savePrefs({ layout: next }); if (r && r.user) setAuthUser(r.user); }
+    catch { setCourseSyncNote("Couldn't save your layout choice to your account — it applies on this page only."); }
   }
 
   async function handleSignOut() {
@@ -2121,6 +2141,17 @@ export default function DM3AGraderV5() {
     aliasListTried.current.add(c.courseCode);
     loadAliasOnlyList(c).catch((e) => setVaultNote(`⚠ ${e.message}`));
   }, [activeCourseCode, courses, authUser, unlockedRosters]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Guided Courses page: load each alias-only course's list (aliases only) so its
+  // card can show how many cards are issued. Classic is left exactly as it was.
+  useEffect(() => {
+    if (!showManageCourses || !authUser || layoutOf(authUser) !== "guided") return;
+    for (const c of courses) {
+      if (!isAliasOnlyCourse(c) || unlockedRosters[c.courseCode] || aliasListTried.current.has(c.courseCode)) continue;
+      aliasListTried.current.add(c.courseCode);
+      loadAliasOnlyList(c).catch((e) => setVaultNote(`⚠ ${e.message}`));
+    }
+  }, [showManageCourses, courses, authUser]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Finding #16 (1): persist the active session — BLIND-SAFE. Only for a
   // vaulted course (results are alias-keyed by construction), and only if a
@@ -5086,7 +5117,7 @@ Return a JSON array with exactly ONE student object.`;
             <h2 style={{ margin: "8px 0 4px", fontSize: 20, fontWeight: 400 }}>Supported Subjects</h2>
             <p style={{ margin: 0, fontSize: 13, color: "#5A5A55" }}>Know your grading confidence level before uploading</p>
           </div>
-          <button onClick={() => setShowTierGuide(false)} style={{ background: "none", border: "none", fontSize: 20, cursor: "pointer", color: "#888" }}>✕</button>
+          <button onClick={closeTierGuide} style={{ background: "none", border: "none", fontSize: 20, cursor: "pointer", color: "#888" }}>✕</button>
         </div>
 
         {/* Tier Legend */}
@@ -5119,7 +5150,7 @@ Return a JSON array with exactly ONE student object.`;
           ))}
         </div>
 
-        <button onClick={() => setShowTierGuide(false)} style={{ ...styles.btn, width: "100%", marginTop: 20 }}>
+        <button onClick={closeTierGuide} style={{ ...styles.btn, width: "100%", marginTop: 20 }}>
           I understand — Start Grading →
         </button>
       </div>
@@ -5221,11 +5252,61 @@ Return a JSON array with exactly ONE student object.`;
   };
 
   // ── SETUP SCREEN ──────────────────────────────────────────────────────────
-  if (step === "setup") return (
-    <div style={styles.root}>
-      {resumeBanner}
-      <HelpPanel />
-      <TierGuideModal />
+  const adminKeyBlock = (<>
+            {/* Admin key — authorizes creating Student Access Codes (same key as the admin dashboard) */}
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ ...styles.label, display: "block", marginBottom: 4 }}>Admin key <span style={{ fontWeight: 400, color: "#888" }}>(to create student access codes)</span></label>
+              <input
+                style={{ ...styles.input, fontFamily: "monospace" }}
+                type="password"
+                placeholder="Your admin dashboard key"
+                value={accessKeyInput}
+                onChange={e => setAccessKeyInput(e.target.value)} />
+              {accessNote && <div style={{ fontSize: 12, color: "#5A5A55", marginTop: 6 }}>{accessNote}</div>}
+            </div>
+  </>);
+  const addCourseRow = (<>
+            {/* Add course */}
+            <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+              <input style={{ ...styles.input, flex: 2, minWidth: 140 }} placeholder="Course code / section" value={addCourseCode} onChange={e => setAddCourseCode(e.target.value)} />
+              <input style={{ ...styles.input, flex: 2, minWidth: 140 }} type="email" placeholder="Professor email" value={addProfessorEmail} onChange={e => setAddProfessorEmail(e.target.value)} />
+              <button type="button" style={styles.btn} onClick={addCourse} disabled={!addCourseCode.trim()}>Add Course</button>
+            </div>
+  </>);
+  const importRow = (<>
+            {/* One-time import of this browser's saved courses into the account.
+                Idempotent — codes already on the account are skipped — so it is
+                safe to run again, and once per machine that holds courses. */}
+            {authUser && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+                <button type="button" style={{ ...styles.btnOutline, padding: "6px 12px", fontSize: 12 }}
+                  disabled={importBusy} onClick={importLocalCourses}>
+                  {importBusy ? "Importing…" : "Import courses from this browser"}
+                </button>
+                <span style={{ fontSize: 12, color: "#888" }}>
+                  Brings courses saved on this device into your account. Safe to click twice.
+                </span>
+              </div>
+            )}
+  </>);
+  const courseEditForm = (<>
+                  <div>
+                    <label style={styles.label}>Course code</label>
+                    <input style={{ ...styles.input, marginBottom: 8 }} value={editCourseCode} onChange={e => setEditCourseCode(e.target.value)} />
+                    <label style={styles.label}>Professor email</label>
+                    <input style={{ ...styles.input, marginBottom: 8 }} type="email" value={editProfessorEmail} onChange={e => setEditProfessorEmail(e.target.value)} />
+                    <label style={styles.label}>Roster — one per line: Name, email</label>
+                    <textarea style={{ ...styles.input, minHeight: 110, resize: "vertical", marginBottom: 8, fontFamily: "monospace" }} placeholder={"One student per line, formatted:\nFull Name, email address"} value={editRosterText} onChange={e => setEditRosterText(e.target.value)} />
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button type="button" style={styles.btn} onClick={saveEdit} disabled={!editCourseCode.trim()}>Save</button>
+                      <button type="button" style={styles.btnOutline} onClick={cancelEdit}>Cancel</button>
+                    </div>
+                  </div>
+  </>);
+  // ── Setup screen pieces (src/setupLayout.js). Classic renders them in the order the
+  // screen has always had; Guided rearranges them. Moving markup into these consts
+  // does not change the DOM React produces.
+  const setupHeader = (<>
       <div style={styles.header}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
@@ -5254,6 +5335,9 @@ Return a JSON array with exactly ONE student object.`;
           {authUser ? (
             <>
               <span>Signed in as <b>{authUser.name || authUser.email}</b></span>
+              <button onClick={() => switchLayout(layoutOf(authUser) === "guided" ? "classic" : "guided")} style={{ background: "none", border: "none", padding: 0, color: "#2860C8", textDecoration: "underline", cursor: "pointer", fontSize: 12 }}>
+                {layoutOf(authUser) === "guided" ? "Switch to Classic layout" : "Switch to Guided layout"}
+              </button>
               <button onClick={handleSignOut} style={{ ...styles.btnOutline, padding: "4px 10px", fontSize: 12 }}>Sign out</button>
             </>
           ) : authLegacy ? (
@@ -5264,7 +5348,8 @@ Return a JSON array with exactly ONE student object.`;
           ) : null}
         </div>
       </div>
-
+  </>);
+  const subjectCard = (<>
       {/* Subject Selection */}
       <div style={styles.card}>
         <label style={styles.label}>Subject *</label>
@@ -5289,14 +5374,16 @@ Return a JSON array with exactly ONE student object.`;
           </div>
         )}
       </div>
-
-      {/* Assignment Info */}
-      <div style={styles.card}>
+  </>);
+  const assignmentNameField = (<>
         <label style={styles.label}>Assignment Name</label>
         <input style={{ ...styles.input, marginBottom: 14 }} placeholder="e.g., Quiz 3 — Linear Systems" value={assignment} onChange={e => setAssignment(e.target.value)} />
+  </>);
+  const rubricField = (<>
         <label style={styles.label}>Additional Rubric Notes (optional)</label>
         <textarea style={{ ...styles.input, minHeight: 80, resize: "vertical", marginBottom: 14 }} placeholder="Any specific grading notes for this assignment..." value={rubric} onChange={e => setRubric(e.target.value)} />
-
+  </>);
+  const dimsField = (<>
         <label style={styles.label}>Scoring Dimensions</label>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 6 }}>
           {DIM_META.map(([key, label]) => (
@@ -5319,15 +5406,12 @@ Return a JSON array with exactly ONE student object.`;
           that change between runs. Unchecking Work Shown also tells the grader that written
           justifications are not expected, so a correct answer is not capped at P3.
         </p>
+  </>);
+  const problemsField = (<>
         <label style={styles.label}>Problems to grade (optional)</label>
         <input style={styles.input} placeholder="e.g. Problems 1, 2a, 2b, 3, 4a, 4b, 4c, 5a, 5b" value={problemScope} onChange={e => setProblemScope(e.target.value)} />
-      </div>
-
-      {/* Blind Grading — inline unlock prompt (shared; see unlockModal). */}
-      {unlockModal}
-
-      {/* At-Risk Tracking — Course Profiles (optional; input + local storage only) */}
-      <div style={styles.card}>
+  </>);
+  const courseCardHeader = (<>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>At-Risk Tracking <span style={{ fontWeight: 400, color: "#888" }}>(optional)</span></h3>
@@ -5337,7 +5421,8 @@ Return a JSON array with exactly ONE student object.`;
             {showManageCourses ? "× Close Manage Courses" : "Manage Courses"}
           </button>
         </div>
-
+  </>);
+  const courseSelector = (<>
         {/* Active course selector */}
         <label style={styles.label}>Course / Section</label>
         {courses.length === 0 ? (
@@ -5350,7 +5435,8 @@ Return a JSON array with exactly ONE student object.`;
             {courses.map(c => <option key={c.courseCode} value={c.courseCode}>{c.courseCode}</option>)}
           </select>
         )}
-
+  </>);
+  const profEmailBlock = (<>
         {activeCourseCode && (
           <div style={{ marginBottom: 4 }}>
             <label style={styles.label}>Professor Email (auto-filled — editable; updates the saved profile)</label>
@@ -5362,7 +5448,8 @@ Return a JSON array with exactly ONE student object.`;
             </div>
           </div>
         )}
-
+  </>);
+  const sessionDetailsGrid = (<>
         {/* Per-session assignment details (NOT tied to a course) */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
           <div>
@@ -5380,399 +5467,8 @@ Return a JSON array with exactly ONE student object.`;
             <input style={styles.input} value={semesterTag} onChange={e => setSemesterTag(e.target.value)} />
           </div>
         </div>
-
-        {/* Manage Courses panel */}
-        {showManageCourses && (
-          <div style={{ marginTop: 16, borderTop: "1px solid #D8D6CE", paddingTop: 16 }}>
-            <h4 style={{ margin: "0 0 10px", fontSize: 13, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color: "#5A5A55" }}>Manage Courses</h4>
-            <div style={{ fontSize: 12, marginBottom: 10 }}>
-              <a href="/blind" target="_blank" rel="noreferrer" style={{ color: "#2860C8" }}>Privacy verification ↗</a>
-              <span style={{ color: "#888" }}> — how the alias/encryption layer works</span>
-            </div>
-            {vaultNote && <div style={{ fontSize: 12.5, background: "#EEF4FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "6px 10px", marginBottom: 10 }}>{vaultNote}</div>}
-
-            {/* Admin key — authorizes creating Student Access Codes (same key as the admin dashboard) */}
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ ...styles.label, display: "block", marginBottom: 4 }}>Admin key <span style={{ fontWeight: 400, color: "#888" }}>(to create student access codes)</span></label>
-              <input
-                style={{ ...styles.input, fontFamily: "monospace" }}
-                type="password"
-                placeholder="Your admin dashboard key"
-                value={accessKeyInput}
-                onChange={e => setAccessKeyInput(e.target.value)} />
-              {accessNote && <div style={{ fontSize: 12, color: "#5A5A55", marginTop: 6 }}>{accessNote}</div>}
-            </div>
-
-            {/* Add course */}
-            <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-              <input style={{ ...styles.input, flex: 2, minWidth: 140 }} placeholder="Course code / section" value={addCourseCode} onChange={e => setAddCourseCode(e.target.value)} />
-              <input style={{ ...styles.input, flex: 2, minWidth: 140 }} type="email" placeholder="Professor email" value={addProfessorEmail} onChange={e => setAddProfessorEmail(e.target.value)} />
-              <button type="button" style={styles.btn} onClick={addCourse} disabled={!addCourseCode.trim()}>Add Course</button>
-            </div>
-
-            {/* One-time import of this browser's saved courses into the account.
-                Idempotent — codes already on the account are skipped — so it is
-                safe to run again, and once per machine that holds courses. */}
-            {authUser && (
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
-                <button type="button" style={{ ...styles.btnOutline, padding: "6px 12px", fontSize: 12 }}
-                  disabled={importBusy} onClick={importLocalCourses}>
-                  {importBusy ? "Importing…" : "Import courses from this browser"}
-                </button>
-                <span style={{ fontSize: 12, color: "#888" }}>
-                  Brings courses saved on this device into your account. Safe to click twice.
-                </span>
-              </div>
-            )}
-            {courseSyncNote && (
-              <div style={{ fontSize: 12, color: "#5A5A55", background: "#FEF9EC", border: "1px solid #F5C842", borderRadius: 6, padding: "8px 10px", marginBottom: 12 }}>
-                {courseSyncNote}
-              </div>
-            )}
-
-            {/* Course list */}
-            {courses.length === 0 && <div style={{ fontSize: 13, color: "#888" }}>No courses yet.</div>}
-            {courses.map(c => (
-              <div key={c.courseCode} style={{ border: "1px solid #D8D6CE", borderRadius: 6, padding: 12, marginBottom: 10 }}>
-                {editingCourseCode === c.courseCode ? (
-                  <div>
-                    <label style={styles.label}>Course code</label>
-                    <input style={{ ...styles.input, marginBottom: 8 }} value={editCourseCode} onChange={e => setEditCourseCode(e.target.value)} />
-                    <label style={styles.label}>Professor email</label>
-                    <input style={{ ...styles.input, marginBottom: 8 }} type="email" value={editProfessorEmail} onChange={e => setEditProfessorEmail(e.target.value)} />
-                    <label style={styles.label}>Roster — one per line: Name, email</label>
-                    <textarea style={{ ...styles.input, minHeight: 110, resize: "vertical", marginBottom: 8, fontFamily: "monospace" }} placeholder={"One student per line, formatted:\nFull Name, email address"} value={editRosterText} onChange={e => setEditRosterText(e.target.value)} />
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button type="button" style={styles.btn} onClick={saveEdit} disabled={!editCourseCode.trim()}>Save</button>
-                      <button type="button" style={styles.btnOutline} onClick={cancelEdit}>Cancel</button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <div>
-                      <div style={{ fontWeight: 700 }}>{c.courseCode}</div>
-                      <div style={{ fontSize: 12, color: "#5A5A55" }}>
-                        {c.professorEmail || "(no email)"} · {isVaulted(c)
-                          ? <span style={{ color: "#0F6E56", fontWeight: 700 }}>🔒 secured</span>
-                          : isAliasOnlyCourse(c)
-                            ? <span style={{ color: "#185FA5", fontWeight: 700 }}>alias-only{unlockedRosters[c.courseCode] ? ` · ${unlockedRosters[c.courseCode].length} cards` : ""}</span>
-                            : `${(c.roster?.length || 0)} students`}
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" style={styles.btnOutline} onClick={() => startEdit(c)}>Edit</button>
-                      <button type="button" style={{ ...styles.btnOutline, color: "#9f1239", borderColor: "#9f1239" }} onClick={() => deleteCourse(c.courseCode)}>Delete</button>
-                    </div>
-                  </div>
-
-                  {/* Student Access Code — instructor-linked unlimited Student Mode */}
-                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: "#5A5A55", marginBottom: 6 }}>Student Access Code</div>
-                    {c.studentAccessCode ? (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontFamily: "monospace", fontSize: 15, fontWeight: 700, letterSpacing: "0.04em", color: "#1B2A4A", background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "3px 10px" }}>{c.studentAccessCode}</span>
-                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => copyAccessCode(c)}>{copiedCode === c.courseCode ? "✓ Copied" : "Copy"}</button>
-                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={accessBusy === c.courseCode} onClick={() => generateAccessCode(c, { regenerate: true })}>{accessBusy === c.courseCode ? "Working…" : "Regenerate"}</button>
-                        <span style={{ fontSize: 11.5, color: "#888" }}>Students enter this for unlimited access (up to {"100"}/day).</span>
-                      </div>
-                    ) : (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 12.5, color: "#888" }}>Not generated yet.</span>
-                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 10px", fontSize: 12 }} disabled={accessBusy === c.courseCode || !accessKeyInput.trim()} onClick={() => generateAccessCode(c, { regenerate: false })}>{accessBusy === c.courseCode ? "Working…" : "Generate code"}</button>
-                        {!accessKeyInput.trim() && <span style={{ fontSize: 11.5, color: "#888" }}>Enter your admin key above first.</span>}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Blind Grading per-course controls (Part A) */}
-                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
-                    {isVaulted(c) ? (
-                      <div style={{ fontSize: 12 }}>
-                        <span style={{ color: "#0F6E56", fontWeight: 700 }}>🔒 Secured</span>
-                        {c.vaultCreatedAt && <span style={{ color: "#5A5A55", marginLeft: 8 }}>· aliases generated {new Date(c.vaultCreatedAt).toLocaleDateString()}</span>}
-                        {unlockedRosters[c.courseCode]
-                          ? <span style={{ color: "#0F6E56", marginLeft: 8 }}>· Unlocked ({unlockedRosters[c.courseCode].length} students · names in memory only)</span>
-                          : <button type="button" style={{ ...styles.btnOutline, marginLeft: 8, padding: "2px 8px", fontSize: 12 }} onClick={() => openUnlock(c.courseCode, "Enter your course passphrase to unlock names for this session.", () => {})}>Unlock</button>}
-                        {trustedCodes.includes(c.courseCode) && (
-                          <div style={{ marginTop: 6, color: "#185FA5" }}>
-                            🖥 Trusted on this device until {TRUST_EXPIRES_LABEL}
-                            <button type="button" style={{ ...styles.btnOutline, marginLeft: 8, padding: "2px 8px", fontSize: 12 }} onClick={() => runVault(() => revokeDeviceTrust(c.courseCode))}>Revoke</button>
-                          </div>
-                        )}
-                        {trustRefusals[c.courseCode] && (
-                          <div style={{ marginTop: 6, color: "#854F0B" }}>⚠ {trustRefusals[c.courseCode]}</div>
-                        )}
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-                          {/* #21: view/print the codes so the instructor can distribute them (unlocked only). */}
-                          {unlockedRosters[c.courseCode] && (
-                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>
-                              {viewAliases === c.courseCode ? "Hide aliases" : "👁 View aliases"}
-                            </button>
-                          )}
-                          {unlockedRosters[c.courseCode] && (
-                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print alias cards</button>
-                          )}
-                          <label style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, cursor: "pointer", margin: 0 }}>
-                            Update roster (CSV)
-                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => updateRosterFromCsv(c, f)); }} />
-                          </label>
-                          {/* #19 recovery: write a saved alias,studentName list back into the vault
-                              verbatim, for when a re-secure minted new codes and orphaned printed cards. */}
-                          <label title="Write a saved alias,studentName CSV back into the vault verbatim. REPLACES the current alias set." style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, cursor: "pointer", margin: 0 }}>
-                            Restore aliases (CSV)
-                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => restoreAliasesFromCsv(c, f)); }} />
-                          </label>
-                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(async () => { const v = await getVault(c.courseCode); if (v) downloadKeyBackup(c.courseCode, v.blob); else setVaultNote("No vault found to back up."); })}>Re-download backup</button>
-                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, color: "#9f1239", borderColor: "#9f1239" }} disabled={vaultBusy} onClick={() => { if (window.confirm(`Purge the secured roster for ${c.courseCode}? Grade history stays; the encrypted name mapping is removed from the server and this session.`)) runVault(() => purgeCourseVault(c)); }}>Purge vault</button>
-                        </div>
-                        {/* #43: migration to server-managed encryption. Only on an UNLOCKED
-                            course, because the roster it sends is the one the passphrase
-                            just decrypted in this browser. */}
-                        <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
-                          <div style={{ fontSize: 12, fontWeight: 700, color: "#185FA5", marginBottom: 4 }}>Server-managed encryption (new)</div>
-                          <div style={{ fontSize: 11.5, color: "#5A5A55", marginBottom: 6 }}>
-                            Moves this course's roster to keys the server holds, so you never type a passphrase again
-                            and a lost one can never orphan your printed alias cards. Your old passphrase vault is
-                            left exactly as it is until you confirm the match below.
-                          </div>
-                          {!unlockedRosters[c.courseCode] ? (
-                            <div style={{ fontSize: 11.5, color: "#854F0B" }}>Unlock this course first — the migration sends the roster this browser just decrypted.</div>
-                          ) : !c.id ? (
-                            <div style={{ fontSize: 11.5, color: "#854F0B" }}>
-                              This course has no permanent id on your account yet. Sign out and back in to sync your courses, then come back.
-                            </div>
-                          ) : (
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                              <button type="button" disabled={vaultBusy}
-                                style={{ ...styles.btn, padding: "5px 12px", fontSize: 12 }}
-                                onClick={() => runVault(() => migrateRosterToServer(c))}>
-                                {migration && migration.courseCode === c.courseCode ? "Re-send roster" : "Migrate to server-managed encryption"}
-                              </button>
-                              {migration && migration.courseCode === c.courseCode && (
-                                <label style={{ ...styles.btnOutline, padding: "5px 12px", fontSize: 12, cursor: "pointer", margin: 0 }}>
-                                  {migration.report ? "Choose a different card file" : "2 · Check against printed cards (CSV)"}
-                                  <input type="file" accept=".csv,text/csv" style={{ display: "none" }}
-                                    onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => checkMigrationAgainstCards(f)); }} />
-                                </label>
-                              )}
-                            </div>
-                          )}
-
-                          {migration && migration.courseCode === c.courseCode && (
-                            <div style={{ marginTop: 8 }}>
-                              <div style={{ fontSize: 11.5, color: "#0F6E56", fontWeight: 600 }}>
-                                ✓ {migration.count} students stored under server-managed keys (key version {migration.keyVersion}) and read back identically.
-                              </div>
-                              {migration.report && (
-                                <>
-                                  <pre style={{ marginTop: 8, marginBottom: 0, maxHeight: 260, overflow: "auto", background: migration.report.safe ? "#E7F2EE" : "#FCEBEB",
-                                    border: `1px solid ${migration.report.safe ? "#9FCBBB" : "#F5BEBE"}`, borderRadius: 6, padding: "8px 10px",
-                                    fontSize: 11.5, lineHeight: 1.5, whiteSpace: "pre-wrap", fontFamily: "ui-monospace, Menlo, monospace", color: "#1A1A18" }}>
-                                    {migration.reportText}
-                                  </pre>
-                                  {/* Rows the card file had that were never students. Skipped, but
-                                      shown: nothing is dropped out of an instructor's sight. */}
-                                  {(migration.skippedCards || []).length > 0 && (
-                                    <div style={{ marginTop: 6, fontSize: 11.5, color: "#5A5A55" }}>
-                                      Ignored {migration.skippedCards.length} row(s) in that file that were never students:{" "}
-                                      {migration.skippedCards.map((x) => `${x.row.name || [x.row.first, x.row.last].filter(Boolean).join(" ")} (${x.reason})`).join("; ")}
-                                    </div>
-                                  )}
-
-                                  {/* Cards belonging to nobody in the roster. Usually a withdrawal.
-                                      Only the instructor knows, so each one is ticked off by hand. */}
-                                  {!migration.confirmed && (migration.report.cardsNotInRoster || []).length > 0 && (
-                                    <div style={{ marginTop: 8, padding: "8px 10px", background: "#FFF8E6", border: "1px solid #E8D9A8", borderRadius: 6 }}>
-                                      <div style={{ fontSize: 11.5, fontWeight: 700, color: "#854F0B", marginBottom: 4 }}>
-                                        These printed cards belong to nobody in the roster
-                                      </div>
-                                      <div style={{ fontSize: 11.5, color: "#5A5A55", marginBottom: 6 }}>
-                                        Usually someone who withdrew. Tick each one you can account for. If you cannot
-                                        place a card, stop — it may mean a student was dropped from the roster by mistake.
-                                      </div>
-                                      {migration.report.cardsNotInRoster.map((c) => (
-                                        <label key={c.alias} style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5, padding: "2px 0", cursor: "pointer" }}>
-                                          <input type="checkbox" disabled={vaultBusy}
-                                            checked={(migration.acknowledged || []).includes(c.alias)}
-                                            onChange={() => toggleAcknowledgedCard(c.alias)} />
-                                          <span>{c.card} <span style={{ fontFamily: "ui-monospace, Menlo, monospace" }}>({c.alias})</span> — no longer in the course</span>
-                                        </label>
-                                      ))}
-                                    </div>
-                                  )}
-
-                                  <div style={{ marginTop: 6, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                                    {migration.confirmed ? (
-                                      <span style={{ fontSize: 12, fontWeight: 700, color: "#0F6E56" }}>✓ Confirmed — recorded on the server.</span>
-                                    ) : (
-                                      <>
-                                        <button type="button" disabled={vaultBusy || migrationBlocked.length > 0}
-                                          title={migrationBlocked.length ? migrationBlocked.join(" ") : ""}
-                                          style={{ ...styles.btn, padding: "5px 12px", fontSize: 12, opacity: migrationBlocked.length ? 0.45 : 1, cursor: migrationBlocked.length ? "not-allowed" : "pointer" }}
-                                          onClick={() => runVault(() => confirmMigrationVerified())}>
-                                          3 · Confirm this matches my cards
-                                        </button>
-                                        {migrationBlocked.length > 0 && (
-                                          <span style={{ fontSize: 11.5, color: "#9f1239" }}>{migrationBlocked[0]}</span>
-                                        )}
-                                      </>
-                                    )}
-                                  </div>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* §3.3: automatic name-zone redaction toggle (default ON for vaulted courses). */}
-                        <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, cursor: "pointer", color: "#5A5A55" }}>
-                          <input type="checkbox" checked={c.redactNames !== false} onChange={e => persistCourses(courses.map(x => x.courseCode === c.courseCode ? { ...x, redactNames: e.target.checked } : x))} />
-                          <span>Auto-redact handwritten names on page 1 before grading{c.redactNames !== false ? "" : " (off)"}</span>
-                        </label>
-                        {/* Student self-check scope: what a STUDENT's own run is scored on for this course. */}
-                        <div style={{ marginTop: 8, color: "#5A5A55" }}>
-                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Student self-check scores</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 14px" }}>
-                            {DIM_META.map(([key, label]) => (
-                              <label key={key} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-                                <input
-                                  type="checkbox"
-                                  checked={(c.studentDims || ALL_DIMS)[key] !== false}
-                                  onChange={e => setCourseStudentDims(c, key, e.target.checked)}
-                                />
-                                <span>{label}</span>
-                              </label>
-                            ))}
-                          </div>
-                          <div style={{ fontSize: 11, marginTop: 3 }}>Applies to students who enter this course's access code. Your own grading scope is set per assignment on the setup form.</div>
-                        </div>
-                        {/* #21: current roster/aliases, so an instructor can read the codes before updating or distributing. */}
-                        {viewAliases === c.courseCode && unlockedRosters[c.courseCode] && (
-                          <div style={{ marginTop: 8, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6 }}>
-                            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                              <thead><tr><th style={{ textAlign: "left", padding: "4px 8px", background: "#F8F7F4" }}>Alias</th><th style={{ textAlign: "left", padding: "4px 8px", background: "#F8F7F4" }}>{projectorMode ? "Student (hidden — projector mode)" : "Student"}</th></tr></thead>
-                              <tbody>
-                                {unlockedRosters[c.courseCode].map((s, si) => (
-                                  <tr key={si}><td style={{ padding: "4px 8px", fontFamily: "monospace", color: "#2860C8", borderTop: "1px solid #EFEEE8" }}>{s.alias}</td><td style={{ padding: "4px 8px", borderTop: "1px solid #EFEEE8", color: projectorMode ? "#AAA" : undefined }}>{projectorMode ? "— hidden —" : (s.studentName || `${s.firstName || ""} ${s.lastName || ""}`.trim())}</td></tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    ) : isAliasOnlyCourse(c) ? (
-                      /* Alias-only course: no roster was ever uploaded. Only aliases exist. */
-                      <div style={{ fontSize: 12, textAlign: "left" }}>
-                        <div style={{ color: "#185FA5", fontWeight: 700 }}>Alias-only course · no student names stored</div>
-                        <div style={{ color: "#5A5A55", marginTop: 3 }}>
-                          {unlockedRosters[c.courseCode]
-                            ? `${unlockedRosters[c.courseCode].length} alias cards issued.`
-                            : "Alias list not loaded in this browser yet."}{" "}
-                          Grades scanned or photographed work only; typed submissions are refused.
-                        </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
-                          {!unlockedRosters[c.courseCode] && (
-                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => loadAliasOnlyList(c))}>Load alias list</button>
-                          )}
-                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print all alias cards</button>
-                          {unlockedRosters[c.courseCode] && (
-                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>
-                              {viewAliases === c.courseCode ? "Hide aliases" : "👁 View aliases"}
-                            </button>
-                          )}
-                          <span style={{ color: "#5A5A55", marginLeft: 6 }}>Add</span>
-                          <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards to add"
-                            value={aliasCardCount[c.courseCode] ?? "5"}
-                            onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
-                            style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
-                          <button type="button" style={{ ...styles.btn, padding: "5px 10px", fontSize: 12 }} disabled={vaultBusy}
-                            onClick={() => runVault(() => generateAliasOnlyCards(c, Number(aliasCardCount[c.courseCode] ?? "5")))}>
-                            more cards
-                          </button>
-                        </div>
-                        <div style={{ color: "#888", marginTop: 4 }}>Cards already handed out never change. New cards are added to the list and printed on their own.</div>
-                        {viewAliases === c.courseCode && unlockedRosters[c.courseCode] && (
-                          <div style={{ marginTop: 8, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6, padding: "6px 8px", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: "2px 12px", fontFamily: "monospace", color: "#2860C8", fontSize: 12, textAlign: "left" }}>
-                            {unlockedRosters[c.courseCode].map((x) => <span key={x.alias} style={{ whiteSpace: "nowrap" }}>{x.alias}</span>)}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div style={{ fontSize: 12 }}>
-                        {/* Alias-only offer: only on a definite "no roster anywhere" (aliasOnlyOfferState). */}
-                        {(() => { const st = aliasOnlyOfferState({ course: c, vaultSeen: serverVaultSeen[c.courseCode], signedIn: !!authUser }); return st === "hidden" ? null : st === "checking" ? (
-                          <div style={{ color: "#888", marginBottom: 10, textAlign: "left" }}>Checking whether this course already has a roster…</div>
-                        ) : st === "check-failed" ? (
-                          <div style={{ color: "#854F0B", marginBottom: 10, textAlign: "left" }}>Couldn't check whether this course already has a roster, so alias-only mode isn't offered. Close and reopen Manage Courses to try again.</div>
-                        ) : (
-                          <div style={{ background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "8px 10px", marginBottom: 10, textAlign: "left" }}>
-                            <div style={{ fontWeight: 700, color: "#185FA5" }}>No roster? Make this an alias-only course</div>
-                            <div style={{ color: "#5A5A55", marginTop: 3 }}>
-                              Print anonymous alias cards and hand one to each student. No names are uploaded or stored.
-                              Alias-only courses grade scanned or photographed work only — typed submissions are refused,
-                              because without a roster they can't be checked for names.
-                            </div>
-                            {!authUser || !c.id ? (
-                              <div style={{ color: "#854F0B", marginTop: 6 }}>Sign in to your account (and let your courses sync) to use alias-only mode — the aliases are stored with your account.</div>
-                            ) : (
-                              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
-                                <span>Generate</span>
-                                <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards"
-                                  value={aliasCardCount[c.courseCode] ?? "30"}
-                                  onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
-                                  style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
-                                <button type="button" style={{ ...styles.btn, padding: "5px 12px", fontSize: 12 }} disabled={vaultBusy}
-                                  onClick={() => { const n = Number(aliasCardCount[c.courseCode] ?? "30"); if (window.confirm(`Make ${c.courseCode} an alias-only course and generate ${n} alias cards?\n\nThis can't be undone: the course will never hold a roster, and it will refuse typed submissions.`)) runVault(() => generateAliasOnlyCards(c, n)); }}>
-                                  alias cards
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        ); })()}
-                        {/* #9: BB Grade Center CSV import — the canonical roster source. */}
-                        <div style={{ marginBottom: 8 }}>
-                          <label style={{ ...styles.btnOutline, padding: "4px 10px", fontSize: 12, cursor: "pointer", margin: 0, display: "inline-block" }}>
-                            📥 Import BB Grade Center CSV
-                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => importBBRoster(c, f)); }} />
-                          </label>
-                          <span style={{ color: "#888", marginLeft: 8 }}>captures Last/First/Username/Student ID/email for export matching</span>
-                        </div>
-                        {serverVaultSeen[c.courseCode] ? (
-                          /* #40: a secured roster exists on the server; this browser just
-                             doesn't hold the passphrase. Offering "Secure roster" here is
-                             how a course gets re-secured by accident, which mints a new
-                             alias set and orphans every printed alias card. */
-                          <div style={{ background: "#E6F1FB", border: "1px solid #A3C4E8", borderRadius: 6, padding: "8px 10px", marginBottom: 6, color: "#185FA5" }}>
-                            <div style={{ fontWeight: 700 }}>🔒 Secured roster exists on the server — locked in this browser.</div>
-                            <div style={{ marginTop: 3 }}>
-                              The names are encrypted on the server and this browser does not hold the passphrase, so it cannot show them.
-                              Unlock to use this course. Do <b>not</b> secure it again — that creates a brand-new set of aliases and every printed alias card stops matching.
-                            </div>
-                            <button type="button" style={{ ...styles.btn, padding: "5px 12px", fontSize: 12, marginTop: 8 }}
-                              onClick={() => openUnlock(c.courseCode, "Enter this course's passphrase to unlock its names for this session.", () => {})}>
-                              Unlock this course
-                            </button>
-                          </div>
-                        ) : (
-                          <div style={{ color: "#854F0B", marginBottom: 6 }}>⚠ {(c.roster?.length || 0)} names stored <b>unencrypted</b> on this device. Secure them:</div>
-                        )}
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                          <input type="password" placeholder={`Passphrase (≥${MIN_PASSPHRASE_LEN})`} value={securePass[c.courseCode] || ""} onChange={e => setSecurePass(m => ({ ...m, [c.courseCode]: e.target.value }))} style={{ ...styles.input, flex: 1, minWidth: 160, marginBottom: 0, padding: "6px 8px", fontSize: 13 }} />
-                          <button type="button" style={{ ...styles.btn, padding: "5px 10px", fontSize: 12 }} disabled={!(c.roster?.length) || vaultBusy} onClick={() => runVault(async () => { await secureCourse(c, securePass[c.courseCode] || ""); setSecurePass(m => ({ ...m, [c.courseCode]: "" })); setVaultNote(`${c.courseCode} secured — backup key downloaded, plaintext purged from this device.`); })}>🔒 Secure roster</button>
-                        </div>
-                        <div style={{ color: "#888", marginTop: 4 }}>No recovery — a lost passphrase with no backup means the mapping is gone. A backup key file downloads automatically.</div>
-                      </div>
-                    )}
-                  </div>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
+  </>);
+  const uploadCard = (<>
       {/* Three-Zone Upload */}
       <div style={styles.card}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>
@@ -6025,9 +5721,11 @@ Return a JSON array with exactly ONE student object.`;
           )}
         </div>
       </div>
-
+  </>);
+  const errorBanner = (<>
       {error && <div style={{ background: "#FCEBEB", border: "1px solid #F5BEBE", borderRadius: 6, padding: "10px 14px", marginBottom: 16, color: "#A32D2D", fontSize: 13 }}>{error}</div>}
-
+  </>);
+  const gradeButton = (<>
       {(() => {
         const blocked = fileSizeWarnings.some(w => w.type === "oversized");
         return (
@@ -6039,6 +5737,560 @@ Return a JSON array with exactly ONE student object.`;
           </button>
         );
       })()}
+  </>);
+  // One course's controls under its header (Student Access Code, Blind Grading).
+  // `g` = Guided: shown under "Advanced", with the main actions and danger items removed.
+  function renderCourseDetails(c, g = false) {
+    const gm = g ? courseCardModel(c, { unlocked: !!unlockedRosters[c.courseCode], cardCount: (unlockedRosters[c.courseCode] || []).length, vaultSeen: serverVaultSeen[c.courseCode], signedIn: !!authUser }) : null;
+    return (<>
+                  {/* Student Access Code — instructor-linked unlimited Student Mode */}
+                  {(!g || gm.showAccessCode) && (
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "#5A5A55", marginBottom: 6 }}>Student Access Code</div>
+                    {g && adminKeyBlock}
+                    {c.studentAccessCode ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontFamily: "monospace", fontSize: 15, fontWeight: 700, letterSpacing: "0.04em", color: "#1B2A4A", background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "3px 10px" }}>{c.studentAccessCode}</span>
+                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => copyAccessCode(c)}>{copiedCode === c.courseCode ? "✓ Copied" : "Copy"}</button>
+                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={accessBusy === c.courseCode} onClick={() => generateAccessCode(c, { regenerate: true })}>{accessBusy === c.courseCode ? "Working…" : "Regenerate"}</button>
+                        <span style={{ fontSize: 11.5, color: "#888" }}>Students enter this for unlimited access (up to {"100"}/day).</span>
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 12.5, color: "#888" }}>Not generated yet.</span>
+                        <button type="button" style={{ ...styles.btnOutline, padding: "3px 10px", fontSize: 12 }} disabled={accessBusy === c.courseCode || !accessKeyInput.trim()} onClick={() => generateAccessCode(c, { regenerate: false })}>{accessBusy === c.courseCode ? "Working…" : "Generate code"}</button>
+                        {!accessKeyInput.trim() && <span style={{ fontSize: 11.5, color: "#888" }}>Enter your admin key above first.</span>}
+                      </div>
+                    )}
+                  </div>
+                  )}
+
+                  {/* Blind Grading per-course controls (Part A) */}
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
+                    {isVaulted(c) ? (
+                      <div style={{ fontSize: 12 }}>
+                        <span style={{ color: "#0F6E56", fontWeight: 700 }}>🔒 Secured</span>
+                        {c.vaultCreatedAt && <span style={{ color: "#5A5A55", marginLeft: 8 }}>· aliases generated {new Date(c.vaultCreatedAt).toLocaleDateString()}</span>}
+                        {unlockedRosters[c.courseCode]
+                          ? <span style={{ color: "#0F6E56", marginLeft: 8 }}>· Unlocked ({unlockedRosters[c.courseCode].length} students · names in memory only)</span>
+                          : g ? null : <button type="button" style={{ ...styles.btnOutline, marginLeft: 8, padding: "2px 8px", fontSize: 12 }} onClick={() => openUnlock(c.courseCode, "Enter your course passphrase to unlock names for this session.", () => {})}>Unlock</button>}
+                        {trustedCodes.includes(c.courseCode) && (
+                          <div style={{ marginTop: 6, color: "#185FA5" }}>
+                            🖥 Trusted on this device until {TRUST_EXPIRES_LABEL}
+                            <button type="button" style={{ ...styles.btnOutline, marginLeft: 8, padding: "2px 8px", fontSize: 12 }} onClick={() => runVault(() => revokeDeviceTrust(c.courseCode))}>Revoke</button>
+                          </div>
+                        )}
+                        {trustRefusals[c.courseCode] && (
+                          <div style={{ marginTop: 6, color: "#854F0B" }}>⚠ {trustRefusals[c.courseCode]}</div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                          {/* #21: view/print the codes so the instructor can distribute them (unlocked only). */}
+                          {!g && unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>
+                              {viewAliases === c.courseCode ? "Hide aliases" : "👁 View aliases"}
+                            </button>
+                          )}
+                          {!g && unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print alias cards</button>
+                          )}
+                          <label style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, cursor: "pointer", margin: 0 }}>
+                            Update roster (CSV)
+                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => updateRosterFromCsv(c, f)); }} />
+                          </label>
+                          {/* #19 recovery: write a saved alias,studentName list back into the vault
+                              verbatim, for when a re-secure minted new codes and orphaned printed cards. */}
+                          <label title="Write a saved alias,studentName CSV back into the vault verbatim. REPLACES the current alias set." style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, cursor: "pointer", margin: 0 }}>
+                            Restore aliases (CSV)
+                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => restoreAliasesFromCsv(c, f)); }} />
+                          </label>
+                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(async () => { const v = await getVault(c.courseCode); if (v) downloadKeyBackup(c.courseCode, v.blob); else setVaultNote("No vault found to back up."); })}>Re-download backup</button>
+                          {!g && (
+                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12, color: "#9f1239", borderColor: "#9f1239" }} disabled={vaultBusy} onClick={() => { if (window.confirm(`Purge the secured roster for ${c.courseCode}? Grade history stays; the encrypted name mapping is removed from the server and this session.`)) runVault(() => purgeCourseVault(c)); }}>Purge vault</button>
+                          )}
+                        </div>
+                        {/* #43: migration to server-managed encryption. Only on an UNLOCKED
+                            course, because the roster it sends is the one the passphrase
+                            just decrypted in this browser. */}
+                        <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #D8D6CE" }}>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: "#185FA5", marginBottom: 4 }}>Server-managed encryption (new)</div>
+                          <div style={{ fontSize: 11.5, color: "#5A5A55", marginBottom: 6 }}>
+                            Moves this course's roster to keys the server holds, so you never type a passphrase again
+                            and a lost one can never orphan your printed alias cards. Your old passphrase vault is
+                            left exactly as it is until you confirm the match below.
+                          </div>
+                          {!unlockedRosters[c.courseCode] ? (
+                            <div style={{ fontSize: 11.5, color: "#854F0B" }}>Unlock this course first — the migration sends the roster this browser just decrypted.</div>
+                          ) : !c.id ? (
+                            <div style={{ fontSize: 11.5, color: "#854F0B" }}>
+                              This course has no permanent id on your account yet. Sign out and back in to sync your courses, then come back.
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                              <button type="button" disabled={vaultBusy}
+                                style={{ ...styles.btn, padding: "5px 12px", fontSize: 12 }}
+                                onClick={() => runVault(() => migrateRosterToServer(c))}>
+                                {migration && migration.courseCode === c.courseCode ? "Re-send roster" : "Migrate to server-managed encryption"}
+                              </button>
+                              {migration && migration.courseCode === c.courseCode && (
+                                <label style={{ ...styles.btnOutline, padding: "5px 12px", fontSize: 12, cursor: "pointer", margin: 0 }}>
+                                  {migration.report ? "Choose a different card file" : "2 · Check against printed cards (CSV)"}
+                                  <input type="file" accept=".csv,text/csv" style={{ display: "none" }}
+                                    onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => checkMigrationAgainstCards(f)); }} />
+                                </label>
+                              )}
+                            </div>
+                          )}
+
+                          {migration && migration.courseCode === c.courseCode && (
+                            <div style={{ marginTop: 8 }}>
+                              <div style={{ fontSize: 11.5, color: "#0F6E56", fontWeight: 600 }}>
+                                ✓ {migration.count} students stored under server-managed keys (key version {migration.keyVersion}) and read back identically.
+                              </div>
+                              {migration.report && (
+                                <>
+                                  <pre style={{ marginTop: 8, marginBottom: 0, maxHeight: 260, overflow: "auto", background: migration.report.safe ? "#E7F2EE" : "#FCEBEB",
+                                    border: `1px solid ${migration.report.safe ? "#9FCBBB" : "#F5BEBE"}`, borderRadius: 6, padding: "8px 10px",
+                                    fontSize: 11.5, lineHeight: 1.5, whiteSpace: "pre-wrap", fontFamily: "ui-monospace, Menlo, monospace", color: "#1A1A18" }}>
+                                    {migration.reportText}
+                                  </pre>
+                                  {/* Rows the card file had that were never students. Skipped, but
+                                      shown: nothing is dropped out of an instructor's sight. */}
+                                  {(migration.skippedCards || []).length > 0 && (
+                                    <div style={{ marginTop: 6, fontSize: 11.5, color: "#5A5A55" }}>
+                                      Ignored {migration.skippedCards.length} row(s) in that file that were never students:{" "}
+                                      {migration.skippedCards.map((x) => `${x.row.name || [x.row.first, x.row.last].filter(Boolean).join(" ")} (${x.reason})`).join("; ")}
+                                    </div>
+                                  )}
+
+                                  {/* Cards belonging to nobody in the roster. Usually a withdrawal.
+                                      Only the instructor knows, so each one is ticked off by hand. */}
+                                  {!migration.confirmed && (migration.report.cardsNotInRoster || []).length > 0 && (
+                                    <div style={{ marginTop: 8, padding: "8px 10px", background: "#FFF8E6", border: "1px solid #E8D9A8", borderRadius: 6 }}>
+                                      <div style={{ fontSize: 11.5, fontWeight: 700, color: "#854F0B", marginBottom: 4 }}>
+                                        These printed cards belong to nobody in the roster
+                                      </div>
+                                      <div style={{ fontSize: 11.5, color: "#5A5A55", marginBottom: 6 }}>
+                                        Usually someone who withdrew. Tick each one you can account for. If you cannot
+                                        place a card, stop — it may mean a student was dropped from the roster by mistake.
+                                      </div>
+                                      {migration.report.cardsNotInRoster.map((c) => (
+                                        <label key={c.alias} style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11.5, padding: "2px 0", cursor: "pointer" }}>
+                                          <input type="checkbox" disabled={vaultBusy}
+                                            checked={(migration.acknowledged || []).includes(c.alias)}
+                                            onChange={() => toggleAcknowledgedCard(c.alias)} />
+                                          <span>{c.card} <span style={{ fontFamily: "ui-monospace, Menlo, monospace" }}>({c.alias})</span> — no longer in the course</span>
+                                        </label>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  <div style={{ marginTop: 6, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                                    {migration.confirmed ? (
+                                      <span style={{ fontSize: 12, fontWeight: 700, color: "#0F6E56" }}>✓ Confirmed — recorded on the server.</span>
+                                    ) : (
+                                      <>
+                                        <button type="button" disabled={vaultBusy || migrationBlocked.length > 0}
+                                          title={migrationBlocked.length ? migrationBlocked.join(" ") : ""}
+                                          style={{ ...styles.btn, padding: "5px 12px", fontSize: 12, opacity: migrationBlocked.length ? 0.45 : 1, cursor: migrationBlocked.length ? "not-allowed" : "pointer" }}
+                                          onClick={() => runVault(() => confirmMigrationVerified())}>
+                                          3 · Confirm this matches my cards
+                                        </button>
+                                        {migrationBlocked.length > 0 && (
+                                          <span style={{ fontSize: 11.5, color: "#9f1239" }}>{migrationBlocked[0]}</span>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* §3.3: automatic name-zone redaction toggle (default ON for vaulted courses). */}
+                        <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, cursor: "pointer", color: "#5A5A55" }}>
+                          <input type="checkbox" checked={c.redactNames !== false} onChange={e => persistCourses(courses.map(x => x.courseCode === c.courseCode ? { ...x, redactNames: e.target.checked } : x))} />
+                          <span>Auto-redact handwritten names on page 1 before grading{c.redactNames !== false ? "" : " (off)"}</span>
+                        </label>
+                        {/* Student self-check scope: what a STUDENT's own run is scored on for this course. */}
+                        <div style={{ marginTop: 8, color: "#5A5A55" }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Student self-check scores</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 14px" }}>
+                            {DIM_META.map(([key, label]) => (
+                              <label key={key} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={(c.studentDims || ALL_DIMS)[key] !== false}
+                                  onChange={e => setCourseStudentDims(c, key, e.target.checked)}
+                                />
+                                <span>{label}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <div style={{ fontSize: 11, marginTop: 3 }}>Applies to students who enter this course's access code. Your own grading scope is set per assignment on the setup form.</div>
+                        </div>
+                        {/* #21: current roster/aliases, so an instructor can read the codes before updating or distributing. */}
+                        {!g && viewAliases === c.courseCode && unlockedRosters[c.courseCode] && (
+                          <div style={{ marginTop: 8, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6 }}>
+                            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                              <thead><tr><th style={{ textAlign: "left", padding: "4px 8px", background: "#F8F7F4" }}>Alias</th><th style={{ textAlign: "left", padding: "4px 8px", background: "#F8F7F4" }}>{projectorMode ? "Student (hidden — projector mode)" : "Student"}</th></tr></thead>
+                              <tbody>
+                                {unlockedRosters[c.courseCode].map((s, si) => (
+                                  <tr key={si}><td style={{ padding: "4px 8px", fontFamily: "monospace", color: "#2860C8", borderTop: "1px solid #EFEEE8" }}>{s.alias}</td><td style={{ padding: "4px 8px", borderTop: "1px solid #EFEEE8", color: projectorMode ? "#AAA" : undefined }}>{projectorMode ? "— hidden —" : (s.studentName || `${s.firstName || ""} ${s.lastName || ""}`.trim())}</td></tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    ) : isAliasOnlyCourse(c) ? (
+                      /* Alias-only course: no roster was ever uploaded. Only aliases exist. */
+                      <div style={{ fontSize: 12, textAlign: "left" }}>
+                        <div style={{ color: "#185FA5", fontWeight: 700 }}>Alias-only course · no student names stored</div>
+                        <div style={{ color: "#5A5A55", marginTop: 3 }}>
+                          {unlockedRosters[c.courseCode]
+                            ? `${unlockedRosters[c.courseCode].length} alias cards issued.`
+                            : "Alias list not loaded in this browser yet."}{" "}
+                          Grades scanned or photographed work only; typed submissions are refused.
+                        </div>
+                        {!g && (<>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+                          {!unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => loadAliasOnlyList(c))}>Load alias list</button>
+                          )}
+                          <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print all alias cards</button>
+                          {unlockedRosters[c.courseCode] && (
+                            <button type="button" style={{ ...styles.btnOutline, padding: "3px 8px", fontSize: 12 }} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>
+                              {viewAliases === c.courseCode ? "Hide aliases" : "👁 View aliases"}
+                            </button>
+                          )}
+                          <span style={{ color: "#5A5A55", marginLeft: 6 }}>Add</span>
+                          <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards to add"
+                            value={aliasCardCount[c.courseCode] ?? "5"}
+                            onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
+                            style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
+                          <button type="button" style={{ ...styles.btn, padding: "5px 10px", fontSize: 12 }} disabled={vaultBusy}
+                            onClick={() => runVault(() => generateAliasOnlyCards(c, Number(aliasCardCount[c.courseCode] ?? "5")))}>
+                            more cards
+                          </button>
+                        </div>
+                        <div style={{ color: "#888", marginTop: 4 }}>Cards already handed out never change. New cards are added to the list and printed on their own.</div>
+                        {viewAliases === c.courseCode && unlockedRosters[c.courseCode] && (
+                          <div style={{ marginTop: 8, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6, padding: "6px 8px", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: "2px 12px", fontFamily: "monospace", color: "#2860C8", fontSize: 12, textAlign: "left" }}>
+                            {unlockedRosters[c.courseCode].map((x) => <span key={x.alias} style={{ whiteSpace: "nowrap" }}>{x.alias}</span>)}
+                          </div>
+                        )}
+                        </>)}
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: 12 }}>
+                        {/* Alias-only offer: only on a definite "no roster anywhere" (aliasOnlyOfferState). */}
+                        {(() => { const st = aliasOnlyOfferState({ course: c, vaultSeen: serverVaultSeen[c.courseCode], signedIn: !!authUser }); return (g || st === "hidden") ? null : st === "checking" ? (
+                          <div style={{ color: "#888", marginBottom: 10, textAlign: "left" }}>Checking whether this course already has a roster…</div>
+                        ) : st === "check-failed" ? (
+                          <div style={{ color: "#854F0B", marginBottom: 10, textAlign: "left" }}>Couldn't check whether this course already has a roster, so alias-only mode isn't offered. Close and reopen Manage Courses to try again.</div>
+                        ) : (
+                          <div style={{ background: "#F1F5FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "8px 10px", marginBottom: 10, textAlign: "left" }}>
+                            <div style={{ fontWeight: 700, color: "#185FA5" }}>No roster? Make this an alias-only course</div>
+                            <div style={{ color: "#5A5A55", marginTop: 3 }}>
+                              Print anonymous alias cards and hand one to each student. No names are uploaded or stored.
+                              Alias-only courses grade scanned or photographed work only — typed submissions are refused,
+                              because without a roster they can't be checked for names.
+                            </div>
+                            {!authUser || !c.id ? (
+                              <div style={{ color: "#854F0B", marginTop: 6 }}>Sign in to your account (and let your courses sync) to use alias-only mode — the aliases are stored with your account.</div>
+                            ) : (
+                              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+                                <span>Generate</span>
+                                <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards"
+                                  value={aliasCardCount[c.courseCode] ?? "30"}
+                                  onChange={(e) => setAliasCardCount((m) => ({ ...m, [c.courseCode]: e.target.value }))}
+                                  style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
+                                <button type="button" style={{ ...styles.btn, padding: "5px 12px", fontSize: 12 }} disabled={vaultBusy}
+                                  onClick={() => { const n = Number(aliasCardCount[c.courseCode] ?? "30"); if (window.confirm(`Make ${c.courseCode} an alias-only course and generate ${n} alias cards?\n\nThis can't be undone: the course will never hold a roster, and it will refuse typed submissions.`)) runVault(() => generateAliasOnlyCards(c, n)); }}>
+                                  alias cards
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ); })()}
+                        {/* #9: BB Grade Center CSV import — the canonical roster source. */}
+                        {(!g || gm.kind === "names") && (
+                        <div style={{ marginBottom: 8 }}>
+                          <label style={{ ...styles.btnOutline, padding: "4px 10px", fontSize: 12, cursor: "pointer", margin: 0, display: "inline-block" }}>
+                            📥 Import BB Grade Center CSV
+                            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => importBBRoster(c, f)); }} />
+                          </label>
+                          <span style={{ color: "#888", marginLeft: 8 }}>captures Last/First/Username/Student ID/email for export matching</span>
+                        </div>
+                        )}
+                        {!g && (<>
+                        {serverVaultSeen[c.courseCode] ? (
+                          /* #40: a secured roster exists on the server; this browser just
+                             doesn't hold the passphrase. Offering "Secure roster" here is
+                             how a course gets re-secured by accident, which mints a new
+                             alias set and orphans every printed alias card. */
+                          <div style={{ background: "#E6F1FB", border: "1px solid #A3C4E8", borderRadius: 6, padding: "8px 10px", marginBottom: 6, color: "#185FA5" }}>
+                            <div style={{ fontWeight: 700 }}>🔒 Secured roster exists on the server — locked in this browser.</div>
+                            <div style={{ marginTop: 3 }}>
+                              The names are encrypted on the server and this browser does not hold the passphrase, so it cannot show them.
+                              Unlock to use this course. Do <b>not</b> secure it again — that creates a brand-new set of aliases and every printed alias card stops matching.
+                            </div>
+                            <button type="button" style={{ ...styles.btn, padding: "5px 12px", fontSize: 12, marginTop: 8 }}
+                              onClick={() => openUnlock(c.courseCode, "Enter this course's passphrase to unlock its names for this session.", () => {})}>
+                              Unlock this course
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ color: "#854F0B", marginBottom: 6 }}>⚠ {(c.roster?.length || 0)} names stored <b>unencrypted</b> on this device. Secure them:</div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <input type="password" placeholder={`Passphrase (≥${MIN_PASSPHRASE_LEN})`} value={securePass[c.courseCode] || ""} onChange={e => setSecurePass(m => ({ ...m, [c.courseCode]: e.target.value }))} style={{ ...styles.input, flex: 1, minWidth: 160, marginBottom: 0, padding: "6px 8px", fontSize: 13 }} />
+                          <button type="button" style={{ ...styles.btn, padding: "5px 10px", fontSize: 12 }} disabled={!(c.roster?.length) || vaultBusy} onClick={() => runVault(async () => { await secureCourse(c, securePass[c.courseCode] || ""); setSecurePass(m => ({ ...m, [c.courseCode]: "" })); setVaultNote(`${c.courseCode} secured — backup key downloaded, plaintext purged from this device.`); })}>🔒 Secure roster</button>
+                        </div>
+                        <div style={{ color: "#888", marginTop: 4 }}>No recovery — a lost passphrase with no backup means the mapping is gone. A backup key file downloads automatically.</div>
+                        </>)}
+                      </div>
+                    )}
+                  </div>
+    </>);
+  }
+  // ── Guided layout (new accounts; src/setupLayout.js). Same pieces as Classic,
+  // rearranged: Course → Subject → Assignment → uploads, optional fields under
+  // "More options"; Manage Courses replaces the form as its own page.
+  function guidedCourseCard(c) {
+    const unlocked = !!unlockedRosters[c.courseCode];
+    const m = courseCardModel(c, { unlocked, cardCount: (unlockedRosters[c.courseCode] || []).length, vaultSeen: serverVaultSeen[c.courseCode], signedIn: !!authUser });
+    const small = { ...styles.btnOutline, padding: "5px 12px", fontSize: 12.5 };
+    const main = { ...styles.btn, padding: "6px 14px", fontSize: 12.5 };
+    const countBox = (fallback) => (
+      <input type="number" min={1} max={ALIAS_ONLY_MAX} aria-label="Number of alias cards"
+        value={aliasCardCount[c.courseCode] ?? fallback}
+        onChange={(e) => setAliasCardCount((x) => ({ ...x, [c.courseCode]: e.target.value }))}
+        style={{ ...styles.input, width: 64, marginBottom: 0, padding: "4px 6px", fontSize: 13 }} />
+    );
+    const action = (id) => {
+      switch (id) {
+        case "unlock":
+          return <button type="button" style={main} onClick={() => openUnlock(c.courseCode, "Enter your course passphrase to unlock names for this session.", () => {})}>Unlock</button>;
+        case "view-aliases":
+          return <button type="button" style={main} onClick={() => setViewAliases(viewAliases === c.courseCode ? null : c.courseCode)}>{viewAliases === c.courseCode ? "Hide aliases" : "View aliases"}</button>;
+        case "print-cards":
+          return <button type="button" style={small} disabled={vaultBusy} onClick={() => runVault(() => printAliasCards(c))}>🖨 Print alias cards</button>;
+        case "add-cards":
+          return (<span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>{countBox("5")}
+            <button type="button" style={main} disabled={vaultBusy} onClick={() => runVault(() => generateAliasOnlyCards(c, Number(aliasCardCount[c.courseCode] ?? "5")))}>Add cards</button></span>);
+        case "import-csv":
+          return (<label style={{ ...main, cursor: "pointer", margin: 0, display: "inline-block" }}>📥 Import roster CSV
+            <input type="file" accept=".csv,text/csv" style={{ display: "none" }} onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) runVault(() => importBBRoster(c, f)); }} /></label>);
+        case "make-alias-only":
+          if (m.offer === "offer") {
+            return (<span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+              <span style={{ fontSize: 12.5, color: "#5A5A55" }}>or no roster:</span>{countBox("30")}
+              <button type="button" style={small} disabled={vaultBusy}
+                onClick={() => { const n = Number(aliasCardCount[c.courseCode] ?? "30"); if (window.confirm(`Make ${c.courseCode} an alias-only course and generate ${n} alias cards?\n\nThis can't be undone: the course will never hold a roster, and it will refuse typed submissions.`)) runVault(() => generateAliasOnlyCards(c, n)); }}>
+                Make alias-only + cards</button></span>);
+          }
+          return <span style={{ fontSize: 12, color: m.offer === "check-failed" ? "#854F0B" : "#888" }}>{
+            m.offer === "checking" ? "Checking for an existing roster…"
+              : m.offer === "check-failed" ? "Couldn't check for an existing roster — reopen this page to try alias-only."
+                : "Sign in to use alias-only mode."}</span>;
+        case "secure":
+          return (<span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <input type="password" placeholder={`Passphrase (≥${MIN_PASSPHRASE_LEN})`} value={securePass[c.courseCode] || ""} onChange={(e) => setSecurePass((x) => ({ ...x, [c.courseCode]: e.target.value }))} style={{ ...styles.input, width: 180, marginBottom: 0, padding: "5px 8px", fontSize: 13 }} />
+            <button type="button" style={main} disabled={vaultBusy} onClick={() => runVault(async () => { await secureCourse(c, securePass[c.courseCode] || ""); setSecurePass((x) => ({ ...x, [c.courseCode]: "" })); setVaultNote(`${c.courseCode} secured — backup key downloaded, plaintext purged from this device.`); })}>🔒 Secure roster</button></span>);
+        case "edit":
+          return <button type="button" style={small} onClick={() => startEdit(c)}>Edit</button>;
+        default:
+          return null;
+      }
+    };
+    const typedBack = (what) => window.prompt(`${what} for ${c.courseCode}?\n\nThis cannot be undone. Type the course code to confirm:`);
+    return (
+      <div key={c.courseCode} style={{ border: "1px solid #D8D6CE", borderRadius: 8, padding: 14, marginBottom: 12, textAlign: "left" }}>
+        {editingCourseCode === c.courseCode ? courseEditForm : (<>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 700, fontSize: 16 }}>{c.courseCode}</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: m.kind.startsWith("secured") ? "#0F6E56" : m.kind === "alias-only" ? "#185FA5" : m.kind === "names" ? "#854F0B" : "#5A5A55" }}>{m.label}</span>
+          </div>
+          <div style={{ fontSize: 12, color: "#888", marginTop: 2 }}>{c.professorEmail || "(no email)"}</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
+            {m.primary.map((id) => <span key={id}>{action(id)}</span>)}
+          </div>
+          {viewAliases === c.courseCode && unlocked && (
+            <div style={{ marginTop: 10, maxHeight: 200, overflowY: "auto", border: "1px solid #E6E4DC", borderRadius: 6, padding: "6px 8px", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))", gap: "2px 12px", fontSize: 12 }}>
+              {unlockedRosters[c.courseCode].map((x) => (
+                <span key={x.alias} style={{ whiteSpace: "nowrap" }}><span style={{ fontFamily: "monospace", color: "#2860C8" }}>{x.alias}</span>
+                  {!projectorMode && (x.studentName || x.lastName) ? <span style={{ color: "#5A5A55" }}> · {x.studentName || `${x.firstName || ""} ${x.lastName || ""}`.trim()}</span> : null}</span>
+              ))}
+            </div>
+          )}
+          <details style={{ marginTop: 12 }}>
+            <summary style={{ cursor: "pointer", fontSize: 12.5, color: "#5A5A55" }}>Advanced</summary>
+            <div style={{ marginTop: 8 }}>
+              {!m.primary.includes("edit") && <button type="button" style={small} onClick={() => startEdit(c)}>Edit course code / email</button>}
+              {renderCourseDetails(c, true)}
+              <div style={{ marginTop: 14, border: "1px solid #F5BEBE", background: "#FFF7F7", borderRadius: 6, padding: "10px 12px" }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#9f1239", marginBottom: 8 }}>Danger area</div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {m.danger.includes("purge-vault") && (
+                    <button type="button" style={{ ...small, color: "#9f1239", borderColor: "#9f1239" }} disabled={vaultBusy}
+                      onClick={() => { const t = typedBack("Purge the secured roster"); if (t === null) return; if (!confirmsDanger(c, t)) { setVaultNote("Purge cancelled — the course code didn't match."); return; } runVault(() => purgeCourseVault(c)); }}>Purge vault</button>
+                  )}
+                  <button type="button" style={{ ...small, color: "#9f1239", borderColor: "#9f1239" }}
+                    onClick={() => { const t = typedBack("Delete the course"); if (t === null) return; if (!confirmsDanger(c, t)) { setVaultNote("Delete cancelled — the course code didn't match."); return; } deleteCourse(c.courseCode); }}>Delete course</button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </>)}
+      </div>
+    );
+  }
+
+  const guidedCoursesPage = (
+    <div style={styles.card}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+        <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>Courses</h3>
+        <button type="button" style={styles.btnOutline} onClick={() => setShowManageCourses(false)}>← Back to grading</button>
+      </div>
+      {vaultNote && <div style={{ fontSize: 12.5, background: "#EEF4FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "6px 10px", marginBottom: 10 }}>{vaultNote}</div>}
+      {addCourseRow}
+      {importRow}
+      {courseSyncNote && (
+        <div style={{ fontSize: 12, color: "#5A5A55", background: "#FEF9EC", border: "1px solid #F5C842", borderRadius: 6, padding: "8px 10px", marginBottom: 12 }}>{courseSyncNote}</div>
+      )}
+      {courses.length === 0 && <div style={{ fontSize: 13, color: "#888" }}>No courses yet — add one above.</div>}
+      {courses.map((c) => guidedCourseCard(c))}
+      <div style={{ fontSize: 12, marginTop: 6 }}>
+        <a href="/blind" target="_blank" rel="noreferrer" style={{ color: "#2860C8" }}>Privacy verification ↗</a>
+        <span style={{ color: "#888" }}> — how the alias/encryption layer works</span>
+      </div>
+    </div>
+  );
+
+  if (step === "setup" && layoutOf(authUser) === "guided") return (
+    <div style={styles.root}>
+      {resumeBanner}
+      <HelpPanel />
+      <TierGuideModal />
+      {setupHeader}
+      {unlockModal}
+      {showManageCourses ? guidedCoursesPage : (<>
+        <div style={styles.card}>
+          {courseSelector}
+          <button type="button" style={{ ...styles.btnOutline, padding: "5px 12px", fontSize: 12.5 }} onClick={() => setShowManageCourses(true)}>Manage courses →</button>
+        </div>
+        {subjectCard}
+        <div style={styles.card}>{assignmentNameField}</div>
+        {uploadCard}
+        <details style={styles.card}>
+          <summary style={{ cursor: "pointer", fontWeight: 700, fontSize: 14 }}>More options <span style={{ fontWeight: 400, color: "#888", fontSize: 12.5 }}>— rubric notes, scoring dimensions, problems, tracking details</span></summary>
+          <div style={{ marginTop: 14 }}>
+            {rubricField}
+            {dimsField}
+            {problemsField}
+            <div style={{ marginTop: 14 }}>{profEmailBlock}</div>
+            {sessionDetailsGrid}
+          </div>
+        </details>
+        {errorBanner}
+        {gradeButton}
+      </>)}
+    </div>
+  );
+
+  if (step === "setup") return (
+    <div style={styles.root}>
+      {resumeBanner}
+      <HelpPanel />
+      <TierGuideModal />
+      {setupHeader}
+
+      {subjectCard}
+
+      {/* Assignment Info */}
+      <div style={styles.card}>
+        {assignmentNameField}
+        {rubricField}
+
+        {dimsField}
+        {problemsField}
+      </div>
+
+      {/* Blind Grading — inline unlock prompt (shared; see unlockModal). */}
+      {unlockModal}
+
+      {/* At-Risk Tracking — Course Profiles (optional; input + local storage only) */}
+      <div style={styles.card}>
+        {courseCardHeader}
+
+        {courseSelector}
+
+        {profEmailBlock}
+
+        {sessionDetailsGrid}
+
+        {/* Manage Courses panel */}
+        {showManageCourses && (
+          <div style={{ marginTop: 16, borderTop: "1px solid #D8D6CE", paddingTop: 16 }}>
+            <h4 style={{ margin: "0 0 10px", fontSize: 13, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color: "#5A5A55" }}>Manage Courses</h4>
+            <div style={{ fontSize: 12, marginBottom: 10 }}>
+              <a href="/blind" target="_blank" rel="noreferrer" style={{ color: "#2860C8" }}>Privacy verification ↗</a>
+              <span style={{ color: "#888" }}> — how the alias/encryption layer works</span>
+            </div>
+            {vaultNote && <div style={{ fontSize: 12.5, background: "#EEF4FF", border: "1px solid #cfe0ff", borderRadius: 6, padding: "6px 10px", marginBottom: 10 }}>{vaultNote}</div>}
+
+            {adminKeyBlock}
+
+            {addCourseRow}
+
+            {importRow}
+            {courseSyncNote && (
+              <div style={{ fontSize: 12, color: "#5A5A55", background: "#FEF9EC", border: "1px solid #F5C842", borderRadius: 6, padding: "8px 10px", marginBottom: 12 }}>
+                {courseSyncNote}
+              </div>
+            )}
+
+            {/* Course list */}
+            {courses.length === 0 && <div style={{ fontSize: 13, color: "#888" }}>No courses yet.</div>}
+            {courses.map(c => (
+              <div key={c.courseCode} style={{ border: "1px solid #D8D6CE", borderRadius: 6, padding: 12, marginBottom: 10 }}>
+                {editingCourseCode === c.courseCode ? (
+                  courseEditForm
+                ) : (
+                  <>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div>
+                      <div style={{ fontWeight: 700 }}>{c.courseCode}</div>
+                      <div style={{ fontSize: 12, color: "#5A5A55" }}>
+                        {c.professorEmail || "(no email)"} · {isVaulted(c)
+                          ? <span style={{ color: "#0F6E56", fontWeight: 700 }}>🔒 secured</span>
+                          : isAliasOnlyCourse(c)
+                            ? <span style={{ color: "#185FA5", fontWeight: 700 }}>alias-only{unlockedRosters[c.courseCode] ? ` · ${unlockedRosters[c.courseCode].length} cards` : ""}</span>
+                            : `${(c.roster?.length || 0)} students`}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button type="button" style={styles.btnOutline} onClick={() => startEdit(c)}>Edit</button>
+                      <button type="button" style={{ ...styles.btnOutline, color: "#9f1239", borderColor: "#9f1239" }} onClick={() => deleteCourse(c.courseCode)}>Delete</button>
+                    </div>
+                  </div>
+
+                  {renderCourseDetails(c)}
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {uploadCard}
+
+      {errorBanner}
+
+      {gradeButton}
 
     </div>
   );
