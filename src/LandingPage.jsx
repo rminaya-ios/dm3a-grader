@@ -78,7 +78,6 @@ const Btn = ({ children, onClick, variant = "primary", style = {} }) => {
 
 export default function LandingPage({ onSignIn, onStudentStart }) {
   const [email, setEmail] = useState("");
-  const trialStatus = "idle"; // trials retired 2026-12-17; the form now opens sign-in
   const waitlistRef = useRef(null);
 
   useEffect(() => {
@@ -93,9 +92,9 @@ export default function LandingPage({ onSignIn, onStudentStart }) {
   const scrollToWaitlist = () =>
     waitlistRef.current?.scrollIntoView({ behavior: "smooth" });
 
-  // Trial passwords were retired on 2026-12-17: "Start Free Trial" now opens sign-in,
-  // where a new instructor creates a free account.
-  const handleTrialRequest = () => onSignIn();
+  // Trial passwords were retired on 2026-12-17: these buttons open sign-in, where a
+  // new instructor creates an account.
+  const handleGetStarted = () => onSignIn();
 
   const body = {
     fontFamily: "'DM Sans', sans-serif",
@@ -134,7 +133,7 @@ export default function LandingPage({ onSignIn, onStudentStart }) {
             Sign In
           </Btn>
           <Btn onClick={scrollToWaitlist} style={{ padding: "8px 18px", fontSize: 14 }}>
-            Start Free Trial
+            Create an Account
           </Btn>
         </div>
       </nav>
@@ -196,40 +195,29 @@ export default function LandingPage({ onSignIn, onStudentStart }) {
           DM3A Grader™ is the mastery-based grading tool built by a community college math professor — for instructors who grade alone, without institutional support.
         </p>
 
-        {trialStatus === "success" ? (
-          <div style={{ background: "#ecfdf5", border: "1px solid #6ee7b7", borderRadius: 10, padding: "18px 28px", marginBottom: 32, color: "#065f46", fontSize: 16, fontWeight: 500 }}>
-            ✓ Check your email for your trial password.
+        <div style={{ marginBottom: 32 }}>
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginBottom: 12 }}>
+            <input
+              type="email"
+              placeholder="your@email.com"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && handleGetStarted()}
+              style={{ padding: "14px 18px", borderRadius: 8, border: `1px solid ${C.border}`, fontSize: 15, fontFamily: "'DM Sans', sans-serif", minWidth: 220, outline: "none" }}
+            />
+            <Btn onClick={handleGetStarted} style={{ padding: "14px 28px", fontSize: 15, whiteSpace: "nowrap" }}>
+              Create an Account →
+            </Btn>
           </div>
-        ) : (
-          <div style={{ marginBottom: 32 }}>
-            <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", marginBottom: 12 }}>
-              <input
-                type="email"
-                placeholder="your@email.com"
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && handleTrialRequest()}
-                style={{ padding: "14px 18px", borderRadius: 8, border: `1px solid ${C.border}`, fontSize: 15, fontFamily: "'DM Sans', sans-serif", minWidth: 220, outline: "none" }}
-              />
-              <Btn onClick={handleTrialRequest} style={{ padding: "14px 28px", fontSize: 15, whiteSpace: "nowrap" }}>
-                {trialStatus === "loading" ? "Sending..." : "Start Free Trial →"}
-              </Btn>
-            </div>
-            {trialStatus === "error" && (
-              <p style={{ color: "#9f1239", fontSize: 13, margin: 0, textAlign: "center" }}>
-                Something went wrong — email <a href="mailto:support@dm3agrader.com" style={{ color: "#9f1239" }}>support@dm3agrader.com</a>
-              </p>
-            )}
-            <div style={{ display: "flex", gap: 10, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
-              <Btn variant="outline" onClick={() => document.getElementById("how-it-works")?.scrollIntoView({ behavior: "smooth" })} style={{ padding: "10px 22px", fontSize: 14 }}>
-                See how it works
-              </Btn>
-              <Btn variant="outline" onClick={onStudentStart} style={{ padding: "10px 22px", fontSize: 14 }}>
-                I'm a Student →
-              </Btn>
-            </div>
+          <div style={{ display: "flex", gap: 10, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
+            <Btn variant="outline" onClick={() => document.getElementById("how-it-works")?.scrollIntoView({ behavior: "smooth" })} style={{ padding: "10px 22px", fontSize: 14 }}>
+              See how it works
+            </Btn>
+            <Btn variant="outline" onClick={onStudentStart} style={{ padding: "10px 22px", fontSize: 14 }}>
+              I'm a Student →
+            </Btn>
           </div>
-        )}
+        </div>
 
         <p style={{ fontSize: 13, color: C.muted, margin: 0 }}>
           Validated across Elementary Statistics · Intermediate Algebra · Precalculus · 100+ student submissions graded
@@ -574,32 +562,21 @@ export default function LandingPage({ onSignIn, onStudentStart }) {
           You are one of 25 founding members at $9/month. After 25 spots, the price becomes $12/month — but your rate is locked permanently either way.
         </p>
 
-        {trialStatus === "success" ? (
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 10, background: "rgba(255,255,255,0.1)", border: "1px solid rgba(255,255,255,0.2)", borderRadius: 12, padding: "20px 32px", color: C.white, fontSize: 17, fontWeight: 500 }}>
-            ✓ Check your email for your trial password.
+        <div style={{ maxWidth: 480, margin: "0 auto" }}>
+          <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
+            <input
+              type="email"
+              placeholder="your@email.com"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && handleGetStarted()}
+              style={{ flex: 1, minWidth: 220, padding: "13px 18px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.2)", background: "rgba(255,255,255,0.08)", color: C.white, fontSize: 15, fontFamily: "'DM Sans', sans-serif", outline: "none" }}
+            />
+            <Btn onClick={handleGetStarted} style={{ padding: "13px 28px", fontSize: 15, whiteSpace: "nowrap" }}>
+              Create an Account
+            </Btn>
           </div>
-        ) : (
-          <div style={{ maxWidth: 480, margin: "0 auto" }}>
-            <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
-              <input
-                type="email"
-                placeholder="your@email.com"
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && handleTrialRequest()}
-                style={{ flex: 1, minWidth: 220, padding: "13px 18px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.2)", background: "rgba(255,255,255,0.08)", color: C.white, fontSize: 15, fontFamily: "'DM Sans', sans-serif", outline: "none" }}
-              />
-              <Btn onClick={handleTrialRequest} style={{ padding: "13px 28px", fontSize: 15, whiteSpace: "nowrap" }}>
-                {trialStatus === "loading" ? "Sending..." : "Start Free Trial"}
-              </Btn>
-            </div>
-            {trialStatus === "error" && (
-              <p style={{ color: "rgba(255,180,180,0.9)", fontSize: 13, marginTop: 10, textAlign: "center" }}>
-                Something went wrong — email <a href="mailto:support@dm3agrader.com" style={{ color: "rgba(255,200,200,0.9)" }}>support@dm3agrader.com</a>
-              </p>
-            )}
-          </div>
-        )}
+        </div>
       </section>
 
       {/* ── FOOTER ───────────────────────────────────────────────────── */}
