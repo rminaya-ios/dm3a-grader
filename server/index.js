@@ -52,7 +52,10 @@ const { piiGuard } = require('./middleware/piiGuard.js');
 const cookieParser = require('cookie-parser');
 const authRoutes = require('./routes/auth.js');
 const myCoursesRoutes = require('./routes/myCourses.js');
-const { readSession } = require('./lib/auth.js'); // /grade cost-record owner only
+const { readSession } = require('./lib/auth.js');
+const { clientIp } = require('./lib/clients.js');
+// Who may make a paid AI call, and how many per day.
+const { createGradeAccess, limitsFromEnv, normalizeCode, MESSAGES: ACCESS_MESSAGES } = require('./lib/gradeAccess.js');
 
 // ── Blind Grading (Part C-final): BLANKET PII guard — zero exemptions ──────────
 // piiGuard is now on every grading/recording route: /grade, /detect-work,
@@ -386,10 +389,21 @@ async function attachApiUsageToSubmissions(ctx, apiUsage, summary) {
 
 app.post('/grade', piiGuard, async (req, res) => {
   const gradeStartedAt = Date.now();
-  // Owner for the cost record ONLY. Read-only and never rejects: a signed-out
-  // student or trial user grades exactly as before, and nothing about the grade
-  // itself depends on who is signed in.
-  const gradeOwnerId = readSession(req)?.uid || null;
+  // Signed-in instructor, class code, or free-tier ticket — each with a daily limit
+  // (lib/gradeAccess.js). This decides only WHETHER the call is made: nothing about
+  // the grade itself depends on who is asking.
+  const session = readSession(req);
+  const gradeOwnerId = session?.uid || null; // for the cost record
+  const access = await gradeAccess.admit({
+    session, ip: clientIp(req), codeContext: req.body?.codeContext, freeTicket: req.body?.freeTicket,
+  });
+  if (!access.ok) {
+    console.warn(`[GRADE ACCESS] refused: ${access.code}`);
+    return res.status(access.status).json({ error: access.error, code: access.code });
+  }
+  const accessCode = access.kind === 'code' ? access.id : '';
+  const accessCourse = access.kind === 'code' ? access.course : '';
+  let aiAnswered = false; // the call was made, so the use counts
   try {
     const clientBlocks = req.body.contentBlocks || req.body.clientBlocks || [];
     const recvImageBlocks = clientBlocks.filter(b => b.type === 'image');
@@ -524,6 +538,7 @@ If handwriting is difficult to read, give the student benefit of the doubt and a
       console.error('[anthropic] error body:', JSON.stringify(apiErr.error ?? apiErr.message));
       throw apiErr;
     }
+    aiAnswered = true;
     const text = response.content?.[0]?.text ?? '';
     console.log('Sending result, length:', text?.length);
     console.log('AI response preview:', text.slice(0, 200));
@@ -544,10 +559,8 @@ If handwriting is difficult to read, give the student benefit of the doubt and a
       res.json({ result: text });
       // At-Risk Predictor: opportunistic, non-blocking, runs after the response.
       maybeRecordSubmissions(req.body.riskContext, parsed);
-      // Access-code daily counter + early-warning alert (fire-and-forget). Only
-      // does anything when the client forwarded a valid coded session.
-      const codeCtx = req.body.codeContext || null;
-      if (codeCtx && codeCtx.code) tallyCodedSubmission(codeCtx);
+      // Access-code early-warning alert (fire-and-forget).
+      if (accessCode) alertCodeUsage(accessCode, accessCourse, access.count);
       // API cost: identity-free GradingEvent, fire-and-forget, never blocks/breaks.
       recordGradingEvent({
         usage,
@@ -555,8 +568,8 @@ If handwriting is difficult to read, give the student benefit of the doubt and a
         submissionCount: Array.isArray(parsed) ? parsed.length : 1,
         gradingDurationMs: Date.now() - gradeStartedAt,
         recordedVia: 'auto',
-        accessCode: normalizeCode(codeCtx?.code),
-        courseCode: codeCtx?.course || '',
+        accessCode,
+        courseCode: accessCourse,
         ownerId: gradeOwnerId,
       });
     } catch (parseErr) {
@@ -578,22 +591,22 @@ If handwriting is difficult to read, give the student benefit of the doubt and a
       }]);
       res.json({ result: fallback });
       // Tokens were still consumed even though the AI response was unparseable —
-      // still count it against the code's daily budget and tag the cost record.
-      const codeCtxErr = req.body.codeContext || null;
-      if (codeCtxErr && codeCtxErr.code) tallyCodedSubmission(codeCtxErr);
+      // it stays counted against the daily limit and the cost record is tagged.
+      if (accessCode) alertCodeUsage(accessCode, accessCourse, access.count);
       recordGradingEvent({
         usage,
         model: usedModel,
         submissionCount: 1,
         gradingDurationMs: Date.now() - gradeStartedAt,
         recordedVia: 'auto',
-        accessCode: normalizeCode(codeCtxErr?.code),
-        courseCode: codeCtxErr?.course || '',
+        accessCode,
+        courseCode: accessCourse,
         ownerId: gradeOwnerId,
       });
     }
   } catch (err) {
     console.error('Grade error:', err.message);
+    if (!aiAnswered) await access.refund(); // nothing was graded, so nothing was used
     res.status(500).json({ error: err.message });
   }
 });
@@ -714,6 +727,10 @@ app.post('/api/risk/bridge', requireBridgeKey, piiGuard, async (req, res) => {
 // Cheap/fast haiku call — returns classification JSON without grading anything.
 // Called by the student flow ONLY. Any error fails open (passes through).
 app.post('/detect-work', piiGuard, async (req, res) => {
+  const access = await gradeAccess.admitCheck({
+    session: readSession(req), ip: clientIp(req), codeContext: req.body?.codeContext, freeTicket: req.body?.freeTicket,
+  });
+  if (!access.ok) return res.status(access.status).json({ error: access.error, code: access.code });
   const detectStartedAt = Date.now();
   let gatekeeperUsage = null;                          // set once the API call returns
   let gatekeeperModel = 'claude-haiku-4-5-20251001';
@@ -781,41 +798,38 @@ app.post('/detect-work', piiGuard, async (req, res) => {
 });
 // ── END STUDENT WORK GATEKEEPER ────────────────────────────────────────────
 
-// ── STUDENT SUBMISSION COUNTER ─────────────────────────────────────────────
-const STUDENT_FREE_MAX = 5;
+// ── STUDENT FREE TIER ──────────────────────────────────────────────────────
+// Five submissions per email. /student-check-allowance hands out a short-lived
+// ticket; /grade counts the submission itself when it sees the ticket, so the count
+// no longer depends on the browser reporting back.
+const studentEmailFrom = (req) => {
+  const email = String(req.body?.email || '').toLowerCase().trim();
+  return email.includes('@') && email.length <= 254 ? email : '';
+};
 
 app.post('/student-check-allowance', async (req, res) => {
+  const email = studentEmailFrom(req);
+  if (!email) return res.status(400).json({ error: 'Valid email required' });
   try {
-    const email = (req.body.email || '').toLowerCase().trim();
-    if (!email || !email.includes('@')) return res.status(400).json({ error: 'Valid email required' });
-
-    const key = `student:subs:${email}`;
-    const raw = await redis.get(key);
-    const used = raw === null ? 0 : parseInt(raw, 10);
-    const remaining = Math.max(0, STUDENT_FREE_MAX - used);
-    res.json({ allowed: remaining > 0, used, remaining, max: STUDENT_FREE_MAX });
+    res.json(await gradeAccess.freeAllowance(email, clientIp(req)));
   } catch (err) {
-    console.error('[STUDENT COUNTER] check-allowance error — allowing:', err.message);
-    res.json({ allowed: true, used: 0, remaining: STUDENT_FREE_MAX, max: STUDENT_FREE_MAX });
+    console.error('[STUDENT FREE TIER] check-allowance error:', err.message);
+    res.status(503).json({ error: ACCESS_MESSAGES.UNAVAILABLE, code: 'UNAVAILABLE' });
   }
 });
 
+// Reports what is left after a submission. It does NOT count one — /grade already did.
 app.post('/student-record-submission', async (req, res) => {
+  const email = studentEmailFrom(req);
+  if (!email) return res.status(400).json({ error: 'Valid email required' });
   try {
-    const email = (req.body.email || '').toLowerCase().trim();
-    if (!email || !email.includes('@')) return res.status(400).json({ error: 'Valid email required' });
-
-    const key = `student:subs:${email}`;
-    const used = await redis.incr(key);
-    const remaining = Math.max(0, STUDENT_FREE_MAX - used);
-    console.log(`[STUDENT COUNTER] ${email} : used ${used}/${STUDENT_FREE_MAX} (remaining: ${remaining})`);
-    res.json({ used, remaining, max: STUDENT_FREE_MAX });
+    res.json(await gradeAccess.freeRemaining(email));
   } catch (err) {
-    console.error('[STUDENT COUNTER] record error:', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[STUDENT FREE TIER] remaining error:', err.message);
+    res.status(503).json({ error: ACCESS_MESSAGES.UNAVAILABLE });
   }
 });
-// ── END STUDENT SUBMISSION COUNTER ────────────────────────────────────────────
+// ── END STUDENT FREE TIER ────────────────────────────────────────────
 
 app.post('/delete-file', async (req, res) => {
   try {
@@ -842,7 +856,7 @@ const redis = new Redis({
 // code at CODE_DAILY_MAX submissions/day (reset at ET midnight) so a leaked code
 // produces at most a one-day burst; at CODE_ALERT_AT the first crossing pushes one
 // Telegram warning for the day.
-const CODE_DAILY_MAX        = Number(process.env.CODE_DAILY_MAX || 100);
+const CODE_DAILY_MAX        = limitsFromEnv().code; // enforced by lib/gradeAccess.js
 const CODE_ALERT_AT         = Number(process.env.CODE_ALERT_AT || 60);
 const CODE_CHECK_RL_PER_MIN = Number(process.env.CODE_CHECK_RL_PER_MIN || 20);
 const CODE_TZ               = process.env.DASHBOARD_TZ || 'America/New_York';
@@ -865,47 +879,33 @@ function normalizeDims(d) {
   };
 }
 
-function normalizeCode(raw) {
-  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
-}
+const gradeAccess = createGradeAccess({ redis, dayKey: etDayKey });
+
 function makeCode() {
   let s = '';
   for (let i = 0; i < 6; i++) s += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
   return `DM3A-${s}`;
 }
 
-// Fire-and-forget: count one coded submission for today and, the first time the
-// day's count crosses CODE_ALERT_AT, push ONE Telegram warning. Validates the code
-// first and no-ops on an unknown code. The daily CAP is enforced by /code-check
-// before grading, not here. Never throws (grading must be unaffected).
-async function tallyCodedSubmission(codeContext) {
+// Fire-and-forget: the first time a code's day count crosses CODE_ALERT_AT, push ONE
+// Telegram warning. /grade has already counted the submission and enforced the cap
+// (lib/gradeAccess.js). Never throws (grading must be unaffected).
+async function alertCodeUsage(code, course, count) {
   try {
-    const code = normalizeCode(codeContext?.code);
-    if (!code) return;
-    const raw = await redis.get(`accesscode:${code}`);
-    if (!raw) return; // unknown code — don't count or alert
-    const meta = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    const day = etDayKey();
-    const countKey = `codecount:${code}:${day}`;
-    const count = await redis.incr(countKey);
-    if (count === 1) await redis.expire(countKey, CODE_KEY_TTL);
-    console.log(`[ACCESS CODE] ${code} (${meta.course || '?'}) — ${count}/${CODE_DAILY_MAX} today`);
-    if (count >= CODE_ALERT_AT) {
-      const alertKey = `codealert:${code}:${day}`;
-      const first = await redis.set(alertKey, '1', { nx: true, ex: CODE_KEY_TTL });
-      if (first) {
-        console.warn(`[ACCESS CODE ALERT] ${code} (${meta.course || '?'}) crossed ${CODE_ALERT_AT} — ${count} today`);
-        await sendTelegramMessage([
-          `⚠️ *DM3A Access-Code Usage*`,
-          `🔑 Code: ${code}`,
-          `📚 Course: ${meta.course || '(unknown)'}`,
-          `📈 Today: ${count}/${CODE_DAILY_MAX} submissions (warn at ${CODE_ALERT_AT})`,
-          `Daily cap ${CODE_DAILY_MAX} contains a leaked code within a day.`,
-        ].join('\n'));
-      }
-    }
+    console.log(`[ACCESS CODE] ${code} (${course || '?'}) — ${count}/${CODE_DAILY_MAX} today`);
+    if (count < CODE_ALERT_AT) return;
+    const first = await redis.set(`codealert:${code}:${etDayKey()}`, '1', { nx: true, ex: CODE_KEY_TTL });
+    if (!first) return;
+    console.warn(`[ACCESS CODE ALERT] ${code} (${course || '?'}) crossed ${CODE_ALERT_AT} — ${count} today`);
+    await sendTelegramMessage([
+      `⚠️ *DM3A Access-Code Usage*`,
+      `🔑 Code: ${code}`,
+      `📚 Course: ${course || '(unknown)'}`,
+      `📈 Today: ${count}/${CODE_DAILY_MAX} submissions (warn at ${CODE_ALERT_AT})`,
+      `Daily cap ${CODE_DAILY_MAX} contains a leaked code within a day.`,
+    ].join('\n'));
   } catch (err) {
-    console.error('[ACCESS CODE] tally failed (grading unaffected):', err.message);
+    console.error('[ACCESS CODE] alert failed (grading unaffected):', err.message);
   }
 }
 

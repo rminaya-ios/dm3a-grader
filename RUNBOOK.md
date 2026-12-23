@@ -70,8 +70,8 @@ Currently linked to ralph.minaya@gmail.com: ralph.minaya@ctstate.edu, rminaya@us
   reveal what other accounts have.
 - Records that arrive without a cookie (`/api/risk/record` from grading, `/api/risk/bridge`
   from CheckPoint) get their owner from `professorEmail` (primary or linked email).
-- `/grade` sends no cookie, so new GradingEvents (cost telemetry, identity-free) stay
-  unowned until that changes.
+- `/grade` reads the sign-in cookie, so an instructor's GradingEvents (cost telemetry,
+  identity-free) carry their owner. Student self-checks have none.
 - Backfill (already run 2026-11-02; safe to re-run, a second run changes nothing):
   `node scripts/backfillOwner.js --default-owner ralph.minaya@gmail.com [--commit]`
 - Proof: `test/ownerScope.test.js` runs the real server against an in-memory database and
@@ -163,3 +163,24 @@ Spec: `docs/makeup-module-spec.md`. Hub → **Make-up** tile (badge = new reques
 - **Privacy:** photos are redacted on the server (same fail-closed pass as the Grader) before
   they are stored or sent to the AI; transcripts have the student's name removed; the Loom
   link is never opened by code. Logs carry record ids only.
+
+## I. Who can grade, and the daily limits
+
+Every paid AI call needs a signed-in instructor, a class access code, or a free-tier pass
+(`server/lib/gradeAccess.js`). Counts are AI calls and reset at midnight Eastern. An
+instructor's paper usually takes two calls (a scan, then the grade); a student self-check
+takes one. To change a limit, set the variable in Railway; the defaults apply when unset.
+
+| Variable | Default | Limits |
+|---|---|---|
+| `GRADE_ACCOUNT_DAILY_MAX` | 600 | One instructor account, per day |
+| `GRADE_LEGACY_DAILY_MAX` | 200 | Everyone on the shared password together, per day |
+| `CODE_DAILY_MAX` | 100 | One class access code, per day |
+| `FREE_IP_DAILY_MAX` | 20 | Free self-checks from one network (a campus can be one), per day |
+| `FREE_SITE_DAILY_MAX` | 100 | All free self-checks on the site, per day |
+
+Free self-checks are also limited to 5 per email in total.
+
+**Deploying this change:** deploy the frontend first, then merge (which deploys the
+backend). The new pages work with the old server, but a student on the free tier with the
+old page would be refused by the new server until they refresh.

@@ -39,6 +39,8 @@ import { papersLeft } from "./audit/auditLogic.js";
 import { formatProblemLabel } from "./problemLabel.js";
 import { drawProblemRows } from "./pdfProblemRows.js";
 import { generateStudentReportPDF } from "./studentReportPdf.js";
+import StudentResults from "./student/StudentResults.jsx";
+import { practiceReportData, practiceFilename } from "./student/practiceReport.js";
 // Instructor accounts. AuthGate replaces the old shared-password screen; authApi
 // also carries the account-scoped course endpoints used by persistCourses().
 import AuthGate from "./auth/AuthGate.jsx";
@@ -380,6 +382,16 @@ function isRunFatalError(status, text) {
   // API also returns as a 400 invalid_request_error, matched on wording not status.
   if (status === 400) return RUN_FATAL_TEXT.test(String(text || ""));
   return false;
+}
+
+// The server's access check answers { error, code }. → an Error, or null for any
+// other failure (which keeps its normal retry handling).
+function accessRefusal(rawText) {
+  try {
+    const { error, code } = JSON.parse(rawText);
+    if (typeof code !== "string" || typeof error !== "string") return null;
+    return Object.assign(new Error(error), { accessCode: code, isRunFatal: true });
+  } catch { return null; }
 }
 
 // ONE shape for every failed-request row, so no grading path can reintroduce a
@@ -2166,7 +2178,7 @@ export default function DM3AGraderV5() {
   // activeRoster or the unlocked mapping (those hold real names).
   useEffect(() => {
     try {
-      if (step !== "results" || results.length === 0 || !activeVaulted) return;
+      if (isStudentMode || step !== "results" || results.length === 0 || !activeVaulted) return;
       const snap = {
         v: 1, savedAt: Date.now(), courseCode: activeCourseCode, count: results.length,
         subject, assignment, assignmentWeight, assignmentIndex, semesterTag,
@@ -2178,7 +2190,7 @@ export default function DM3AGraderV5() {
       }
       localStorage.setItem(DM3A_SESSION_KEY, JSON.stringify(snap));
     } catch { /* storage unavailable */ }
-  }, [step, results, overrides, studentMapping, activeStudent, activeCourseCode, subject, assignment, assignmentWeight, assignmentIndex, semesterTag, activeVaulted, namesUnlocked, unlockedRosters, audit]);
+  }, [step, results, overrides, studentMapping, activeStudent, activeCourseCode, subject, assignment, assignmentWeight, assignmentIndex, semesterTag, activeVaulted, namesUnlocked, unlockedRosters, audit, isStudentMode]);
 
   // Restore-on-mount: offer resume if a recent snapshot exists for a known course.
   useEffect(() => {
@@ -2919,6 +2931,10 @@ export default function DM3AGraderV5() {
     }
     const rawText = await response.text();
     if (!response.ok) {
+      // A refusal from the server's access check (server/lib/gradeAccess.js): not signed
+      // in, or a daily limit. Waiting won't change it and it applies to the whole run.
+      const refusal = accessRefusal(rawText);
+      if (refusal) throw refusal;
       if ((response.status === 429 || response.status >= 500) && attempt < MAX_ATTEMPTS) {
         const retryAfter = Number(response.headers.get("retry-after"));
         await waitMs(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * 2 ** (attempt - 1));
@@ -2992,7 +3008,7 @@ work_present must be true ONLY when classification is HAS_WORK.`;
   // Called ONLY in the student flow. Sends images to /detect-work (haiku) and
   // returns { pass: true } or { pass: false, reason, classification }.
   // Bias rule: confidence < 0.7 always passes, even if work_present is false.
-  async function detectStudentWork(imageBlocks) {
+  async function detectStudentWork(imageBlocks, access = {}) {
     if (imageBlocks.length === 0) {
       console.log("[STUDENT GATEKEEPER] no image blocks — PASS (nothing to check)");
       return { pass: true };
@@ -3001,7 +3017,7 @@ work_present must be true ONLY when classification is HAS_WORK.`;
       const res = await fetch(`${SERVER_URL}/detect-work`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contentBlocks: imageBlocks, detectionPrompt: DETECT_WORK_PROMPT })
+        body: JSON.stringify({ contentBlocks: imageBlocks, detectionPrompt: DETECT_WORK_PROMPT, ...access })
       });
       const data = await res.json();
       // Guard against missing fields — treat any absent/non-numeric confidence as 0
@@ -4224,6 +4240,7 @@ Return a JSON array with one object per student found in the submission.`;
     // codeContext, when set, rides along on the grade so the server can count/tag it.
     // Invalid code => fall through to the free tier. Capped code => friendly screen.
     let codeContext = null;
+    let freeTicket = null; // free tier: the server's one-time pass for this submission
     const enteredCode = (studentClassCode || "").trim();
 
     if (enteredCode) {
@@ -4265,6 +4282,10 @@ Return a JSON array with one object per student found in the submission.`;
           body: JSON.stringify({ email: normalEmail }),
         });
         const checkData = await checkRes.json();
+        if (checkData.error) { // today's free limit, or the check itself failed
+          setError(checkData.error);
+          return;
+        }
         if (!checkData.allowed) {
           setStudentSubmissionsLeft(0);
           setError("");
@@ -4272,8 +4293,10 @@ Return a JSON array with one object per student found in the submission.`;
           return;
         }
         setStudentSubmissionsLeft(checkData.remaining);
+        freeTicket = checkData.ticket || null;
       } catch {
-        // fail open — network error doesn't block the student
+        setError("We couldn't reach the server. Check your connection and try again.");
+        return;
       }
     }
     // ── END ACCESS CODE / ALLOWANCE CHECK ─────────────────────────────────────
@@ -4337,7 +4360,7 @@ Return a JSON array with one object per student found in the submission.`;
 
     // ── GATEKEEPER ────────────────────────────────────────────────────────
     setLoadingMsg("Checking your submission for student work...");
-    const gate = await detectStudentWork(allImageBlocks);
+    const gate = await detectStudentWork(allImageBlocks, { codeContext, freeTicket });
     if (!gate.pass) {
       setGatekeeperBlocked(true);
       setGatekeeperReason(gate.reason || "");
@@ -4382,16 +4405,21 @@ Return a JSON array with exactly ONE student object.`;
       const effectivePrompt = problemScope.trim()
         ? buildScopeDirectPrefix(problemScope.trim()) + userPrompt
         : userPrompt;
-      const raw = await fetchGradeResult({ contentBlocks, systemPrompt, userPrompt: effectivePrompt, codeContext });
+      const raw = await fetchGradeResult({ contentBlocks, systemPrompt, userPrompt: effectivePrompt, codeContext, freeTicket });
       const parsed = JSON.parse(raw.replace(/```json|```/g, "").trim());
       setResults(applyComputedTier(applyDimScope(Array.isArray(parsed) ? parsed : [parsed], activeDims)));
       gradeSucceeded = true;
     } catch (err) {
+      if (err.accessCode) { // a limit or an expired pass: say so beside the form
+        setError(err.message);
+        setLoading(false);
+        setStep("student-upload");
+        return;
+      }
       setResults([errorResult("Student Submission", err)]);
     }
 
-    // ── RECORD SUBMISSION (free tier only — coded sessions are counted server-side
-    //    against the code's daily budget by /grade, not the per-email counter) ────
+    // ── TRIES LEFT (free tier only) — /grade counted this one; ask what remains ─
     if (gradeSucceeded && !codeContext) {
       try {
         const recRes = await fetch(`${SERVER_URL}/student-record-submission`, {
@@ -4405,13 +4433,13 @@ Return a JSON array with exactly ONE student object.`;
         // non-fatal — counter failure doesn't break the results screen
       }
     }
-    // ── END RECORD SUBMISSION ─────────────────────────────────────────────────
+    // ── END TRIES LEFT ─────────────────────────────────────────────────
 
     setOverrides({});
 
     setAudit(null); setAttachedPages({}); // a fresh run is a fresh audit batch
     setActiveStudent(0);
-    if (heicFailed.length > 0) setHeicFailedFiles(heicFailed);
+    setHeicFailedFiles(heicFailed);
     setLoading(false);
     setStep("results");
   }
@@ -4821,6 +4849,21 @@ Return a JSON array with exactly ONE student object.`;
       growthAreas: student.growthAreas || [],
       colors: { tierColor, tierBg, tierBorder },
     };
+  }
+
+  // Student Mode: the student's own copy, marked as practice on every page.
+  async function downloadPracticeReport() {
+    const doc = await generateStudentReportPDF(practiceReportData(results[activeStudent], {
+      assignment, subject, dateGraded: new Date(gradedAt || Date.now()).toLocaleDateString(),
+    }));
+    doc.save(practiceFilename(assignment));
+  }
+
+  // Keeps the class code / email, subject and assignment so a revision is quick to resend.
+  function startAnotherSelfCheck() {
+    setResults([]); setGradedAt(null); setStudentFiles([]); setHeicFailedFiles([]);
+    setGatekeeperBlocked(false); setGatekeeperReason(""); setError("");
+    setStep("student-upload");
   }
 
   async function downloadStudentVersionReport(student, index) {
@@ -6458,6 +6501,22 @@ Return a JSON array with exactly ONE student object.`;
   if (step === "results") {
     const student = results[activeStudent];
     if (!student) return null;
+    // Students get their own page: feedback only, none of the instructor's controls.
+    if (isStudentMode) {
+      return (
+        <StudentResults
+          result={student}
+          subject={subject}
+          assignment={assignment}
+          submissionsLeft={studentSubmissionsLeft}
+          unreadableFiles={heicFailedFiles}
+          styles={styles}
+          colors={{ tierColor, tierBg, tierBorder }}
+          onDownload={downloadPracticeReport}
+          onAnother={startAnotherSelfCheck}
+        />
+      );
+    }
     const ov = overrides[student.studentName] || {};
     const courseConfig = COURSE_CONFIGS[subject];
     const isBeta = courseConfig?.tier !== "optimized";
@@ -6591,7 +6650,7 @@ Return a JSON array with exactly ONE student object.`;
         </div>
 
         {/* Blind Grading (Part B): names locked → show aliases + unlock prompt */}
-        {!isStudentMode && activeVaultedLocked && activeAliasOnly && results.length >= 1 && (
+        {activeVaultedLocked && activeAliasOnly && results.length >= 1 && (
           <div style={styles.card}>
             <div style={{ fontSize: 14, fontWeight: 600 }}>The alias list for {activeCourseCode} isn't loaded</div>
             <p style={{ margin: "6px 0 10px", fontSize: 13, color: "#5A5A55" }}>
@@ -6601,7 +6660,7 @@ Return a JSON array with exactly ONE student object.`;
             <button type="button" style={styles.btn} disabled={vaultBusy} onClick={() => runVault(() => loadAliasOnlyList(courseByCode(activeCourseCode)))}>Load alias list</button>
           </div>
         )}
-        {!isStudentMode && activeVaultedLocked && !activeAliasOnly && results.length >= 1 && (
+        {activeVaultedLocked && !activeAliasOnly && results.length >= 1 && (
           <div style={styles.card}>
             <div style={{ fontSize: 14, fontWeight: 600 }}>🔒 Names for {activeCourseCode} are locked</div>
             <p style={{ margin: "6px 0 10px", fontSize: 13, color: "#5A5A55" }}>
@@ -6612,7 +6671,7 @@ Return a JSON array with exactly ONE student object.`;
         )}
 
         {/* Phase 3 Step 2 — Confirm Students (roster mapping for tracking; nothing sent to the server) */}
-        {!isStudentMode && activeCourseCode && activeRoster.length >= 1 && results.length >= 1 && (
+        {activeCourseCode && activeRoster.length >= 1 && results.length >= 1 && (
           <div style={styles.card}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
               <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Confirm Students <span style={{ fontWeight: 400, color: "#888" }}>· {activeCourseCode}</span></h3>
@@ -6754,7 +6813,7 @@ Return a JSON array with exactly ONE student object.`;
 
         {/* Grading audit — after Confirm Students (or straight away when this course has
             no roster to confirm). Then the running accuracy record. */}
-        {!isStudentMode && results.some((r) => !isUngraded(r)) && (rosterConfirmed || !(activeCourseCode && activeRoster.length >= 1)) && (
+        {results.some((r) => !isUngraded(r)) && (rosterConfirmed || !(activeCourseCode && activeRoster.length >= 1)) && (
           <>
             <AuditPanel
               results={results}
@@ -6779,24 +6838,6 @@ Return a JSON array with exactly ONE student object.`;
             />
             <AccuracyDashboard courseCode={activeCourseCode} signedIn={!!authUser} refreshKey={auditSavedTick} />
           </>
-        )}
-
-        {/* Student Mode — practice estimate banner (always shown in student flow) */}
-        {isStudentMode && (
-          <div style={{ background: "#EFF6FF", border: "1px solid #BFDBFE", borderRadius: 6, padding: "10px 14px", marginBottom: 16, fontSize: 13, color: "#1D4ED8" }}>
-            <strong>Practice estimate only.</strong> These Proficiency Levels are for your own review and revision — they are not an official grade and will not appear in your instructor's gradebook.
-            {studentSubmissionsLeft !== null && studentSubmissionsLeft > 0 && (
-              <span style={{ marginLeft: 10, color: "#1E40AF", fontWeight: 600 }}>
-                {studentSubmissionsLeft} free submission{studentSubmissionsLeft !== 1 ? "s" : ""} left.
-              </span>
-            )}
-            {studentSubmissionsLeft !== null && studentSubmissionsLeft <= 0 && (
-              <span style={{ marginLeft: 10, color: "#B45309", fontWeight: 600 }}>
-                You've used all 5 free submissions.{" "}
-                <a href="mailto:support@dm3agrader.com?subject=Student%20Access%20Request" style={{ color: "#B45309" }}>Contact for access →</a>
-              </span>
-            )}
-          </div>
         )}
 
         {/* Beta Warning */}
@@ -6871,7 +6912,7 @@ Return a JSON array with exactly ONE student object.`;
         {/* #36: re-grade only what failed. Sits under both failure banners because it
             covers every ungraded row — a request that errored and a file that would
             not convert alike. */}
-        {!isStudentMode && results.some(s => isUngraded(s)) && (() => {
+        {results.some(s => isUngraded(s)) && (() => {
           const ungradedRows = results.filter(s => isUngraded(s));
           const ok = results.length - ungradedRows.length;
           const retryable = ungradedRows.filter(s => s._subId).length;
@@ -6891,7 +6932,7 @@ Return a JSON array with exactly ONE student object.`;
         })()}
 
         {/* Blackboard export (Blind Grading, Part D) — vaulted + unlocked only */}
-        {!isStudentMode && activeVaulted && namesUnlocked && !activeAliasOnly && results.length >= 1 && (
+        {activeVaulted && namesUnlocked && !activeAliasOnly && results.length >= 1 && (
           <Suspense fallback={null}>
             <BBExport
               results={results}
@@ -6986,13 +7027,9 @@ Return a JSON array with exactly ONE student object.`;
                       <div style={{ fontSize: 11, color: "#888", marginBottom: 4 }}>NOT GRADED</div>
                       <div style={{ fontSize: 15, fontWeight: 700, color: "#A32D2D" }}>Not graded — request failed</div>
                       <div style={{ fontSize: 12, color: "#5A5A55", marginTop: 4, lineHeight: 1.5 }}>
-                        {isStudentMode
-                          ? "Your work was not scored. Please try submitting again."
-                          : ungradedReason(student)}
+                        {ungradedReason(student)}
                       </div>
-                      {!isStudentMode && (
-                        <div style={{ fontSize: 11, color: "#888", marginTop: 4 }}>Re-run this submission — there is no score to override.</div>
-                      )}
+                      <div style={{ fontSize: 11, color: "#888", marginTop: 4 }}>Re-run this submission — there is no score to override.</div>
                     </div>
                   );
                 }
@@ -7035,34 +7072,21 @@ Return a JSON array with exactly ONE student object.`;
               ["Accuracy", "accuracy", "accuracy"]
             ].filter(([, key]) => !student.dimensions || student.dimensions[key] != null).map(([label, key, ovKey]) => {
               const val = ov[ovKey] || student.dimensions?.[key] || "P1";
-              const feedbackNote = isStudentMode ? student.dimensionFeedback?.[key] : null;
               return (
                 <div key={key} style={{ background: tierBg[val], border: `1px solid ${tierBorder[val]}`, borderRadius: 6, padding: "10px 12px" }}>
                   <div style={{ fontSize: 11, color: "#5A5A55", marginBottom: 4, fontWeight: 600 }}>{label.toUpperCase()}</div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: feedbackNote ? 6 : 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 0 }}>
                     <span style={{ color: tierColor[val], fontWeight: 700, fontSize: 18 }}>{val}</span>
-                    {!isStudentMode && (
-                      <select style={{ fontSize: 11, padding: "2px 6px", border: `1px solid ${tierBorder[val]}`, borderRadius: 4, background: "transparent" }}
-                        value={val}
-                        onChange={e => setOverrides(prev => ({ ...prev, [student.studentName]: { ...prev[student.studentName], [ovKey]: e.target.value } }))}>
-                        {["P4", "P3", "P2", "P1"].map(t => <option key={t} value={t}>{t}</option>)}
-                      </select>
-                    )}
+                    <select style={{ fontSize: 11, padding: "2px 6px", border: `1px solid ${tierBorder[val]}`, borderRadius: 4, background: "transparent" }}
+                      value={val}
+                      onChange={e => setOverrides(prev => ({ ...prev, [student.studentName]: { ...prev[student.studentName], [ovKey]: e.target.value } }))}>
+                      {["P4", "P3", "P2", "P1"].map(t => <option key={t} value={t}>{t}</option>)}
+                    </select>
                   </div>
-                  {feedbackNote && (
-                    <p style={{ margin: 0, fontSize: 11, color: "#1A1A18", lineHeight: 1.5 }}>{feedbackNote}</p>
-                  )}
                 </div>
               );
             })}
           </div>
-
-          {/* What to work on next (student mode only) */}
-          {isStudentMode && student.whatToWorkOnNext && (
-            <div style={{ background: "#F0FDF4", border: "1px solid #86EFAC", borderRadius: 6, padding: "10px 14px", marginBottom: 16, fontSize: 13, color: "#15803D" }}>
-              <strong>What to work on next:</strong> {student.whatToWorkOnNext}
-            </div>
-          )}
 
           {/* Problem Inventory (from two-pass scan) */}
           {(student._inventory || problemInventory[student.studentName]) && (() => {
